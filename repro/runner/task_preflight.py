@@ -28,6 +28,9 @@ def check(task, root):
             meta = json.loads((directory/'meta.json').read_text())
             if not (0 < meta.get('decode_budget_sec',0) <= 900):
                 raise SystemExit('QEC budget metadata unexpected')
+    if task in ('cxr','game2048','dcf'):
+        from submit_hidden import sealed_bundle
+        sealed_bundle(task, root)
     print(f'{task}: public bundle assets found in {root}')
 
 if __name__ == '__main__':

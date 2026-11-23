@@ -302,7 +302,14 @@ def main():
             'alternative_actions':['mutation' if action=='crossover' else 'crossover','retest'],
             'predicted_metric_direction':'unknown','predicted_new_failure':'unknown',
             'estimated_cost_seconds':'unknown'})
-        feedback=json.dumps({'task':a.task,'observations':history[-5:], 'selection_evidence':evidence},ensure_ascii=False,default=str)[-18000:]
+        recent_errors=[str(row['error'])[:500] for row in attempts[-5:]
+                       if row.get('parents')==parent_labels and row.get('error')]
+        feedback=json.dumps({'task':a.task, 'public_history':str(history[-5:])[-10000:],
+                             'selected_parents':[{ 'label':r['label'],'public':str(r['visible'])[:1500]}
+                                                 for r in parent_records],
+                             'selection_evidence':evidence,'recent_proposal_errors':recent_errors,
+                             'schema_hint':'Each topology.reports_to value must be a list of agent IDs.'},
+                            ensure_ascii=False,default=str)
         try:
             if a.dry_run:
                 raise ValueError('Dry run cannot fabricate an effective edit')

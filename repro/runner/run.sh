@@ -39,7 +39,9 @@ for source in "$ROOT/repro/pool/$TASK"/evolved_*.yaml; do cp -- "$source" "$POOL
 shopt -u nullglob
 [[ $(find "$POOL" -maxdepth 1 -name '*.yaml' | wc -l) -ge 2 ]] || { echo 'At least two parent YAML files required' >&2; exit 2; }
 printf 'RUN_DIR=%s\nRESULTS=%s/results.csv\n' "$OUT" "$STATE"
-python "$RUNNER/task_pipeline.py" "$TASK" --project-root "$ROOT" --task-root "$TASK_ROOT" \
+python -c 'import smolagents'
+BUDGET=$(python -c 'import sys,tomllib;print(tomllib.load(open(sys.argv[1],"rb"))["agent"]["timeout_sec"])' "$TASK_ROOT/task.toml")
+timeout -k 5s "${BUDGET}s" python "$RUNNER/task_pipeline.py" "$TASK" --project-root "$ROOT" --task-root "$TASK_ROOT" \
  --seed-pool "$POOL" --output-dir "$OUT" --seed "$SEED" --max-versions "$MAX_VALID_VERSIONS" 2>&1 | tee "$OUT.log"
 python "$RUNNER/submit_hidden.py" --root "$ROOT" --run "$OUT" --task "$TASK" \
  --harbor-bin "$HARBOR_BIN" 2>&1 | tee "$OUT.hidden_handoff.log"

@@ -559,6 +559,14 @@ execution:
 
             # Extract YAML from response
             mutated_config = extract_yaml_from_response(response)
+            if getattr(self, 'mutation_decision_path', None):
+                spec = yaml.safe_load(mutated_config)
+                edges = (spec.get('topology') or {}).get('reports_to') if isinstance(spec, dict) else None
+                if isinstance(edges, dict) and any(isinstance(v, str) for v in edges.values()):
+                    for node, targets in edges.items():
+                        if isinstance(targets, str):
+                            edges[node] = [targets]
+                    mutated_config = yaml.safe_dump(spec, sort_keys=False, allow_unicode=True)
 
             # Keep a diagnostic for the caller's same-version YAML repair.
             if not validate_mas_config(mutated_config):
@@ -568,6 +576,8 @@ execution:
                     self.last_mutation_validation_error = str(error)[:500]
                 else:
                     self.last_mutation_validation_error = "MAS schema or model allow-list validation failed"
+                if decision_path:
+                    raise ValueError(self.last_mutation_validation_error)
                 logger.warning("Mutated config validation failed, falling back to original")
                 return mas_config
 
@@ -575,6 +585,8 @@ execution:
             return mutated_config
 
         except Exception as e:
+            if getattr(self, "mutation_decision_path", None):
+                raise
             logger.error(f"Mutation failed: {e}")
             logger.warning("Falling back to original configuration")
             return mas_config
