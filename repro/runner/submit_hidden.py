@@ -89,7 +89,9 @@ def main():
  if (not selected_config.is_file() or
      hashlib.sha256(selected_config.read_text().encode()).hexdigest()!=review.get('selected_yaml_sha256')):
   raise ValueError('Frozen selected configuration differs from final public review')
- public_root=root/'rsi_exam_tasks'/TASKS[a.task]
+ base=root/'rsi_exam_tasks/train'
+ public_root=base/TASKS[a.task]
+ if (base/'_historical'/TASKS[a.task]).is_dir():public_root=base/'_historical'/TASKS[a.task]
  task_root=sealed_bundle(a.task,public_root)
  if a.task in ('cxr','dcf','game2048'):
   limit=tomllib.loads((public_root/'task.toml').read_text())['agent']['timeout_sec']

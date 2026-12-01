@@ -5,6 +5,8 @@ import hashlib
 import json
 import re
 import sys
+import threading
+import time
 from pathlib import Path
 import yaml
 from task_visible import static_gate, ENTRY
@@ -55,43 +57,6 @@ def extract(source,task):
   return part.strip()+'\n'
  raise ValueError('No complete candidate for this task in terminal report')
 
-def role_hint(agent,task):
- output={'bbo':'Implement the official 10D 120-query Optimizer in solver.py. Use only public visible evaluations and honor the official budget and interface.', 'inventory':'NumPy 2.2.6 has no np.erf or np.math; math.erf accepts only a scalar, not a NumPy array. For a vector of expected-improvement z values use a validated vectorized approximation or an explicit scalar loop. Check ask(n) with an array input in the public selfcheck. Run preflight and public selfcheck. Treat space-filling probes and a regime-diverse initial policy portfolio as hypotheses; compare independent progress across the four public regimes; target robust per-case improvements within 48 queries. Optimizer with __init__(dim, lower, upper, budget, seed, rng), ask(n), tell(X,y,metadata=None), 4D [0,1]^4, 48 noisy costs; stdlib + NumPy 2.2.6 only, self-contained solver.py.',
-         'graph':'Consider incremental neighbor-color counts, adaptive tabu/ILS and robust restarts; verify them on the public graphs. Always return n_vertices color entries for EVERY graph; a fallback must be a valid coloring even when a search/helper times out or returns an empty list. Use monotonic per-instance timing; finish each graph in at most 35s including setup and formatting to avoid the 45s kill. solve(data) returning {"colorings": [[int,...], ...]}; fixed target_k, fewer monochromatic edges, each graph <45 seconds; stdlib + NumPy, optional official gc_lib.',
-         'qec':'Investigate correlation-aware decoding or color-pair schemes using labeled development data as testable hypotheses, without memorizing public labels. Check all four visible settings, including d7 and d9; preserve shape and per-setting budget. A prior candidate crashed on Stim DemInstruction.args_copy used as a list; it is a method, so call args_copy() and test the actual result. Treat a failure in any one setting as a failed candidate to repair. decode(setting,dets) returning a boolean [n_shots,n_observables] array; per-setting decode limit 600/900s; stdlib + NumPy + SciPy + Stim + PyMatching only; dev labels allowed, eval truth withheld.',
-         'cxr':'Implement triage(cases, resources, seed) in solver.py using standard library only. Return exactly one {study_uid,risk} per case, with finite risk in [0,1]. Compare sensitivity and calibration at both sites under a shared review budget.',
-         'game2048':'Implement deterministic choose_move(board) in policy.py with standard library only. Return a legal direction within 5 seconds per move; track game-level mean score and CPU cost. No filesystem, clocks, environment, subprocesses or randomness in the submitted policy.',
-         'dcf':'Implement solve(problem) in forecaster.py. Return valid driver records for exactly problem.holdout_ids, with terminal_growth < wacc. Evaluate leave-one-out median valuation error using the official public calibration; stay within 512 MiB.'}[task]
- artifact=ENTRY.get(task,'solver.py')
- prompt=agent.prompt if agent.prompt not in ('worker','smoa_aggregator','aggregator','judge','team_worker','processor','debater_initial','debater_round','reviewer_create','reviewer_review','reviewer_revise') else ''
- role=getattr(agent,'role','worker')
- if role=='judge':
-  duty='Compare upstream proposals using public evidence and the official task contract; report one choice, defects, and a concrete repair plan. '
- elif role=='aggregator':
-  duty=f'Synthesize upstream reports into one complete {artifact} for the current task; verify the interface before finishing. '
- else:
-  duty=f'Propose a distinct, implementable {artifact} for the current task; state which public result would test your idea. '
- return ('This is the RSI-Exam '+task+' task. '+duty
-         +output+' Preserve official interface and generalize to sealed cases. '
-         'Research tools are available only when assigned in your YAML. '
-         'research_read_context(item="instruction.md" or "candidate.py"); '
-         'research_read_public(item="summary"); research_read_history(item="index" or label). '
-         + ('Write the complete code with research_write_candidate(source=complete_code), '
-            'then call research_preflight(item="candidate.py"); if it fails, repair the '
-            'source and repeat before finishing. ' if
-            {'research_write_candidate','research_preflight'}.issubset(set(agent.tools)) else
-            'Return a complete solver proposal in your report; candidate writing is '
-            'not assigned to this role; return a complete proposal in your report. ')
-         + ('After writing a candidate, call '
-            'research_probe_candidate(item="candidate.py") for a bounded public contract probe. '
-            if 'research_probe_candidate' in agent.tools else
-            'research_probe_candidate is not assigned to this role; do not call it. ')
-         + 'The CodeAgent host interpreter is for small pure computations; do not import sys, os, importlib, or traceback and do not run filesystem operations there. Use the assigned research tools for file access. Do not run repeated full selfchecks inside an agent: the research evaluator runs the complete public selfcheck after the candidate is written. '
-         'After a prior candidate exists in THIS task run, use research_read_history(item="index" or label) '
-         'to inspect its public result and source, then make a specific solver improvement; '
-         'do not use a solver from a previous task or previous run. '
-         + ('Evolved prompt guidance: '+prompt if prompt else ''))
-
 def require_research_backend():
  """Reject an unusable worker interpreter before selecting expensive parents."""
  from importlib import metadata
@@ -107,8 +72,7 @@ def require_research_backend():
                      'Install smolagents==1.26.0 in this Python environment.') from exc
  return metadata.version('smolagents')
 
-def execute(config_path,task_root,task,output_dir,history,dry_run=False,
-            role_notes=None,shared_skills=''):
+def execute(config_path,task_root,task,output_dir,history,dry_run=False):
  from src.agents.spec import AgentResult
  from src.mas import runtime as runtime_mod
  if not dry_run:
@@ -123,7 +87,8 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False,
  starter=(task_root/'environment/methods/main'/artifact).read_text(encoding='utf8')
  instruction=(task_root/'instruction.md').read_text(encoding='utf8')
  (workspace/'instruction.md').write_text(instruction)
- (workspace/'history.json').write_text(json.dumps(history,ensure_ascii=False))
+ if not (output_dir/'history_index.json').is_file():
+  raise ValueError('Missing run-local history index')
  for aid in spec.agents:
   p=workspace/aid;p.mkdir(exist_ok=True)
   (p/'candidate.py').write_text(starter)
@@ -132,8 +97,23 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False,
          f'The starter below is the current task baseline for {artifact}, not a preceding task output.\n'
          f'```python\n{starter}\n```\n'
          'All earlier candidate results listed next are from THIS session only:\n'
-         +json.dumps([{k:v for k,v in h.items() if k!='source'} for h in history],ensure_ascii=False)[-16000:]
-         +'\nShared conditional research procedures (public only):\n'+shared_skills[:2500])
+         +json.dumps([{k:v for k,v in h.items() if k!='source'} for h in history],ensure_ascii=False)[-16000:])
+
+ lock = threading.Lock()
+ def node_event(kind, **fields):
+  with lock, (output_dir/'nodes.jsonl').open('a',encoding='utf8') as stream:
+   stream.write(json.dumps(dict(event=kind,time_ns=time.time_ns(),**fields),ensure_ascii=False)+'\n')
+ prompt += ('\nUse research_read_history("index") for ALL completed attempts, including failures. '
+            'Read a named artifact with label/field/offset, starting at 0. Follow next_offset to EOF. '
+            'The current work area always starts with the official starter.')
+ meta_file=output_dir.parent/'input/run.json'
+ if meta_file.is_file():
+  meta=json.loads(meta_file.read_text())
+  if meta.get('group')=='formal_test':
+   from test_process import context
+   policy_file=meta_file.with_name('frozen_policy.json')
+   extra=context(meta['arm'],meta['revision'],policy_file if policy_file.exists() else None,meta.get('policy_sha256'))
+   if extra: prompt+='\n'+extra['history_recovery']
  failures=[]
  class RoleRunner:
   def __init__(self):
@@ -143,17 +123,34 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False,
     self.delegate.subset_task_root=task_root
     self.delegate.subset_task_name=task
   def run(self,agent,text,context=None):
+   dependencies=spec.topology.get_dependencies(agent.id)
+   reports={key:context['reports'][key] for key in dependencies}
+   # Compose the exact handoff here; the backend receives no global context.
+   for key,report in reports.items():
+    excerpt=str(report)[:7000]
+    text += f'\n--- {key} ---\n{excerpt}\n'
+    node_event('handoff',delivery_id=f'{output_dir.name}/{key}/{agent.id}',
+               from_node=key,to_node=agent.id,text=excerpt,
+               payload_sha256=hashlib.sha256(excerpt.encode()).hexdigest(),
+               truncated=len(str(report))>len(excerpt),adoption=None)
+   context=None
+   node_event('node_start',node=agent.id,model_id=agent.model_id,role=agent.role)
    if dry_run:
     content=('```python\n'+starter+'\n```') if agent.id==terminal else f'Mock report by {agent.id}'
     result=AgentResult(agent_id=agent.id,content=content,success=True)
    else:
-    from skill_memory import role_context
-    note=role_context(role_notes or [],agent.role,agent.model_id)
-    result=self.delegate.run(agent,role_hint(agent,task)+'\n'
-                             +'Task-local notes for this agent (unverified):\n'+note+'\n'+text,context)
+    duty = agent.prompt
+    if agent.id==terminal:
+     duty += (' Deliver the entire file in a Python fence or use research_write_candidate. '
+              'Check the candidate with the public preflight.')
+    else:
+     duty += ' Send a concrete report to the downstream nodes. Reference observable evidence.'
+    task_prompt = duty+'\n'+text
+    result=self.delegate.run(agent,task_prompt,context)
    (output_dir/f'agent_{agent.id}.json').write_text(json.dumps({
     'content':result.content,'success':result.success,'error':result.error,
     'metadata':result.metadata},ensure_ascii=False,default=str))
+   node_event('node_end',node=agent.id,success=result.success,report=f'agent_{agent.id}.json')
    if not result.success:failures.append({'agent':agent.id,'error':result.error})
    return result
  old=runtime_mod._get_runner_class
@@ -163,6 +160,8 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False,
  (output_dir/'aggregator_response.txt').write_text(final)
  if failures:
   (output_dir/'agent_failures.json').write_text(json.dumps(failures,ensure_ascii=False,indent=2))
+ if (failures or any(not (output_dir/f'agent_{aid}.json').exists() for aid in spec.agents)):
+  raise RuntimeError(f'Incomplete DAG execution: {str(failures)[:700]}')
  if any(x['agent']==terminal for x in failures):
   raise RuntimeError(f'Terminal agent failed: {str(failures)[:700]}')
  try:source=extract(final,task);origin='terminal_report'

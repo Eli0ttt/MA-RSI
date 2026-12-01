@@ -22,10 +22,10 @@ CATALOG_TEXT = 'Task generation tools available to each agent:\n' + '\n'.join(
 LOCK=threading.Lock()
 PUBLIC_PROBES={}  # One bounded budget per candidate MAS execution root.
 
-def audit(root,agent,tool,ok):
+def audit(root,agent,tool,ok,**detail):
  with LOCK:
   with (root/'tool_audit.jsonl').open('a',encoding='utf8') as f:
-   f.write(json.dumps({'agent':agent,'tool':tool,'success':bool(ok)})+'\n')
+   f.write(json.dumps({'agent':agent,'tool':tool,'success':bool(ok),**detail})+'\n')
 
 class Base(Tool):
  output_type='string'
@@ -35,7 +35,7 @@ class Base(Tool):
   self.scratch=self.root/'tool_workspace'/agent
   self.scratch.mkdir(parents=True,exist_ok=True)
   super().__init__()
- def record(self,ok): audit(self.root,self.agent,self.name,ok)
+ def record(self,ok,**detail): audit(self.root,self.agent,self.name,ok,**detail)
 
 class ReadContext(Base):
  name='research_read_context';description=CATALOG[name]
@@ -48,8 +48,18 @@ class ReadContext(Base):
 
 class ReadPublic(Base):
  name='research_read_public';description=CATALOG[name]
- inputs={'item':{'type':'string','description':'Exactly summary'}}
+ inputs={'item':{'type':'string','description':'summary, or for Device I-V, practice/<device ID>'}}
  def forward(self,item:str)->str:
+  if self.task=='iv':
+   cases=json.loads((self.task_root/'environment/data/practice/instances.json').read_text())['instances']
+   if item=='summary':
+    result={'devices':[r['id'] for r in cases],'fields':list(cases[0]),'window_points':len(cases[0]['window']),
+            'extreme_points':len(cases[0]['extreme']),'read_device':'practice/<device ID>'}
+   else:
+    result=next((r for r in cases if item=='practice/'+r['id']),None)
+    if result is None:
+     self.record(False);return 'DENIED: unknown practice device'
+   self.record(True);return json.dumps(result,ensure_ascii=False)
   if item!='summary':self.record(False);return 'DENIED: choose summary'
   if self.task=='qec':
    base=self.task_root/'environment/settings_visible'
@@ -67,6 +77,9 @@ class ReadPublic(Base):
            'calibration_rows':sum(1 for _ in (base/'calibration.jsonl').open())}
   elif self.task=='game2048':
    result=json.loads((self.task_root/'environment/visible_seeds.json').read_text())
+  elif self.task=='tdd':
+   data=json.loads((self.task_root/'environment/data/visible_cases.json').read_text())
+   result={'cases':[{k:r[k] for k in ('case_id','family','category','qubits')} for r in data]}
   elif self.task=='dcf':
    import csv
    base=self.task_root/'environment/data'
@@ -78,8 +91,24 @@ class ReadPublic(Base):
 
 class ReadHistory(Base):
  name='research_read_history';description=CATALOG[name]
- inputs={'item':{'type':'string','description':'Exactly index or a label returned by index'}}
+ inputs={'item':{'type':'string','description':'index, an indexed label, or label/field/offset for paginated artifact text'}}
  def forward(self,item:str)->str:
+  index=self.root/'history_index.json'
+  if index.is_file():
+   rows=json.loads(index.read_text())
+   if item=='index':
+    self.record(True,item=item);return json.dumps(rows,ensure_ascii=False)
+   parts=item.split('/')
+   record=next((row for row in rows if row['label']==parts[0]),None)
+   if len(parts)==1 and record:
+    self.record(True,item=item);return json.dumps(record,ensure_ascii=False)
+   if len(parts)!=3 or not record or parts[1] not in record['artifacts'] or not re.fullmatch(r'[0-9]{1,9}',parts[2]):
+    self.record(False,item=item);return 'DENIED: use index or label/field/offset'
+   path=self.root.parent/record['label']/record['artifacts'][parts[1]]
+   data=path.read_text(encoding='utf8')
+   start=int(parts[2]);end=min(len(data),start+6000)
+   self.record(True,item=item)
+   return json.dumps(dict(text=data[start:end],next_offset=end if end<len(data) else None),ensure_ascii=False)
   path=self.root/'tool_workspace/history.json'
   entries=json.loads(path.read_text()) if path.is_file() else []
   if item=='index':self.record(True);return json.dumps([{k:v for k,v in e.items() if k!='source'} for e in entries])
@@ -93,6 +122,7 @@ class ReadFeedback(Base):
  def forward(self,item:str)->str:
   path=self.root/'tool_workspace/history.json'
   if item!='summary':self.record(False);return 'DENIED: choose summary'
+  if (self.root/'history_index.json').is_file():path=self.root/'history_index.json'
   rows=json.loads(path.read_text()) if path.is_file() else []
   last=rows[-1] if rows else None;self.record(True)
   return json.dumps({k:v for k,v in last.items() if k!='source'},ensure_ascii=False)[:5000] if last else 'NO_PRIOR_VERSION'
@@ -102,6 +132,11 @@ class ReadTrace(Base):
  inputs={'item':{'type':'string','description':'Exactly checkpoints'}}
  def forward(self,item:str)->str:
   path=self.root/'tool_workspace/history.json'
+  if (self.root/'history_index.json').is_file() and item=='checkpoints':
+   rows=json.loads((self.root/'history_index.json').read_text())
+   self.record(True)
+   return (f"Read research_read_history('{rows[-1]['label']}/nodes/0') for the previous node trace."
+           if rows and 'nodes' in rows[-1]['artifacts'] else 'NO_PRIOR_NODE_TRACE')
   if item!='checkpoints':self.record(False);return 'DENIED: choose checkpoints'
   rows=json.loads(path.read_text()) if path.is_file() else []
   last=rows[-1] if rows else None;self.record(True)
@@ -150,15 +185,15 @@ class ProbeCandidate(Base):
    self.record(False);return f'FAIL: {type(exc).__name__}: {exc}'
   # The public, isolated image parses the actual candidate. No task data is
   # mounted from the host and there is no hidden grader access.
-  images={'bbo':'bbo_noisy_continuous','inventory':'bbo_simopt_inventory','graph':'johnson1991_leighton_graph_coloring',
+  images={'tdd':'tddn_contraction_planning','iv':'device_iv_regime_extrapolation','bbo':'bbo_noisy_continuous','inventory':'bbo_simopt_inventory','graph':'johnson1991_leighton_graph_coloring',
           'qec':'qec_decoder_arena','cxr':'cxr_ood_triage_policy',
           'game2048':'game2048_policy_search','dcf':'finscope_dcf_valuation'}
   source=path.read_text(encoding='utf8')
   cmd=['docker','run','--rm','-i','--network','none','--read-only',
        '--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,size=256m',
        '--cpus','2','--memory','4g','--pids-limit','128',
-       '-e','PYTHONDONTWRITEBYTECODE=1','rsi-subset-'+images[self.task]+':public',
-       'python','-c','import ast,sys; ast.parse(sys.stdin.read()); print("PASS: public-image parse")']
+       '-e','PYTHONDONTWRITEBYTECODE=1',os.environ.get('MA_RSI_PROBE_IMAGE') or 'rsi-subset-'+images[self.task]+':public',
+       'python3' if self.task=='iv' else 'python','-c','import ast,sys; ast.parse(sys.stdin.read()); print("PASS: public-image parse")']
   try:
    result=subprocess.run(cmd,input=source,text=True,capture_output=True,timeout=35)
    self.record(result.returncode==0)

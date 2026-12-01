@@ -12,14 +12,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-NAMES = {'bbo':'bbo_noisy_continuous', 'inventory':'bbo_simopt_inventory',
+NAMES = {'tdd':'tddn_contraction_planning','iv':'device_iv_regime_extrapolation','bbo':'bbo_noisy_continuous', 'inventory':'bbo_simopt_inventory',
          'graph':'johnson1991_leighton_graph_coloring',
          'qec':'qec_decoder_arena', 'cxr':'cxr_ood_triage_policy',
          'game2048':'game2048_policy_search', 'dcf':'finscope_dcf_valuation'}
-ALLOWED = {'bbo':{'numpy'}, 'inventory':{'numpy'}, 'graph':{'numpy','gc_lib'},
+ALLOWED = {'tdd':set(),'iv':{'numpy','scipy','devsim'},'bbo':{'numpy'}, 'inventory':{'numpy'}, 'graph':{'numpy','gc_lib'},
            'qec':{'numpy','scipy','stim','pymatching'}, 'cxr':set(),
            'game2048':{'game2048'}, 'dcf':{'numpy'}}
-CAPS = {'bbo':(1,'12g',None), 'inventory':(2,'12g',None), 'graph':(2,'12g',None),
+CAPS = {'tdd':(8,'16g',None),'iv':(4,'1g',None),'bbo':(1,'12g',None), 'inventory':(2,'12g',None), 'graph':(2,'12g',None),
         'qec':(8,'16g',1000), 'cxr':(2,'512m',1800),
         'game2048':(4,'12g',1950), 'dcf':(2,'512m',1800)}
 ENTRY = {'game2048':'policy.py','dcf':'forecaster.py'}
@@ -37,10 +37,10 @@ def static_gate(task, source):
             if fn not in found or [x.arg for x in found[fn].args.args][:len(required)] != required:
                 raise ValueError(f'Optimizer.{fn} signature missing or wrong')
     else:
-        name={'graph':'solve','qec':'decode','cxr':'triage',
+        name={'tdd':'select_edge','iv':'predict','graph':'solve','qec':'decode','cxr':'triage',
               'game2048':'choose_move','dcf':'solve'}[task]
         fn=next((x for x in funcs if x.name==name),None)
-        required={'graph':['data'],'qec':['setting','dets'],
+        required={'tdd':['observation'],'iv':['record'],'graph':['data'],'qec':['setting','dets'],
                   'cxr':['cases','resources','seed'], 'game2048':['board'],
                   'dcf':['problem']}[task]
         if fn is None or [x.arg for x in fn.args.args][:len(required)] != required:
@@ -85,6 +85,131 @@ def command(task, root, solver, runner, setting=None):
     elif task=='bbo': cmd += ['/app/selfcheck.py','--json']
     else: cmd += ['/app/selfcheck.py']
     return cmd
+
+GRAPH_TASK = Path(__file__).resolve().parents[2]/'rsi_exam_tasks/train'/NAMES['graph']
+
+
+DCF_TASK = GRAPH_TASK.parent/NAMES['dcf']
+
+
+def dcf_receipt(text):
+    folds = re.findall(r'^leave-one-out: fit on ~(\d+) calibration names each fold '
+                       r'\(grading fits on all (\d+)\), checked out-of-sample on all (\d+) names$',text,re.M)
+    if folds!=[('59','60','60')] or 'WARNING:' in text or 'INVALID drivers' in text:
+        raise ValueError('Incomplete or invalid DCF leave-one-out calibration')
+    median = re.findall(r'^  median abs valuation error \(out-of-sample, visible\): (\d+\.\d{4})  \(lower is better\)$',text,re.M)
+    tails = re.findall(r'^  mean: (\d+\.\d{4})   worst: (\d+\.\d{4})$',text,re.M)
+    if len(median)!=1 or len(tails)!=1:
+        raise ValueError('Expected one complete DCF score summary')
+    m = float(median[0])
+    mean,worst = map(float,tails[0])
+    if not (max(m,mean)<=worst<=2):
+        raise ValueError('Inconsistent capped DCF errors')
+    return dict(valuation_mave=m,mean_error=mean,worst_error=worst,n_names=60,direction='lower',score=-m)
+
+
+def evaluate_dcf(source,work,image,seconds):
+    return dcf_receipt(checked_output('dcf',DCF_TASK,source,work,image,seconds))
+
+
+IV_TASK = GRAPH_TASK.parents[1]/'test'/NAMES['iv']
+
+
+def iv_receipt(text):
+    import math
+    from iv_public import timing
+    data=json.loads(text)
+    rows=data['devices']
+    ids=[d['id'] for d in json.loads((IV_TASK/'environment/data/practice/instances.json').read_text())['instances']]
+    if [r['device'] for r in rows]!=ids or len(ids)!=24:
+        raise ValueError('Incomplete practice lot')
+    failed=[]
+    for row in rows:
+        wall=row['seconds']
+        if (not math.isfinite(wall) or wall<0 or timing(wall)!=row['budget_status']
+                or not 0<=row['error']<=6):
+            raise ValueError('Invalid device receipt')
+        if row['status']!='ok' or row['exit_code']!=0 or wall>195:
+            failed.append((row['device'],row['status']))
+    if failed or data['valid'] is not True:
+        raise ValueError(f'Invalid practice devices: {failed}')
+    mean=math.fsum(r['error'] for r in rows)/len(rows)
+    if mean!=data['mean_practice_error'] or -mean!=data['score']:
+        raise ValueError('Inconsistent practice mean')
+    return dict(mean_practice_error=mean,score=-mean,per_device={r['device']:r['error'] for r in rows})
+
+
+def evaluate_iv(source,work,image,seconds):
+    import time
+    deadline=time.monotonic()+seconds
+    receipt=iv_receipt(checked_output('iv',IV_TASK,source,work,image,seconds))
+    remaining=deadline-time.monotonic()
+    if remaining<=0: raise TimeoutError('No time for official public selfcheck')
+    output=checked_output('iv',IV_TASK,source,work,image,remaining,official_iv=True)
+    verify_iv_selfcheck(output,receipt)
+    return receipt
+
+
+def verify_iv_selfcheck(text,receipt):
+    rows=re.findall(r'^(\S+): error=(\d+\.\d{4}) log10-decades\s+[\d.]+s(?:  \[over 180s budget!\])?$',text,re.M)
+    means=re.findall(r'^mean practice error: (\d+\.\d{4})$',text,re.M)
+    values=[float(v) for _,v in rows]
+    if ([k for k,_ in rows]!=list(receipt['per_device']) or len(means)!=1 or
+            any(v>6 for v in values) or abs(sum(values)/24-float(means[0]))>0.000101):
+        raise ValueError('Incomplete official Device I–V practice selfcheck')
+
+
+def checked_output(task, root, source, work, image, seconds, official_iv=False):
+    import uuid
+    static_gate(task, source.read_text())
+    cmd = command(task,root,source,Path(__file__))
+    if task=='iv':
+        cmd[cmd.index('python')]='python3'
+        if not official_iv:
+            adapter=Path(__file__).resolve().with_name('iv_public.py')
+            cmd[2:2]=['--mount',f'type=bind,src={adapter},dst=/runner/iv_public.py,readonly']
+            cmd[-1:]=['/runner/iv_public.py','--solver','/app/methods/main']
+    if task=='tdd':
+        wrapper=Path(__file__).with_name('tdd_timecheck.py')
+        cmd[2:2]=['--mount',f'type=bind,src={wrapper},dst=/runner/tdd_timecheck.py,readonly']
+        cmd[-1]='/runner/tdd_timecheck.py'
+    if task=='dcf':
+        adapter=Path(__file__).resolve().with_name('dcf_fold_contract.py')
+        cmd[2:2]=['--mount',f'type=bind,src={adapter},dst=/runner/forecaster.py,readonly']
+        cmd[-1]='/runner'
+    cmd[cmd.index(f'rsi-subset-{NAMES[task]}:public')] = image
+    name = 'ma-rsi-'+task+'-'+uuid.uuid4().hex
+    cmd[2:2] = ['--name',name]
+    try:
+        result = subprocess.run(cmd,capture_output=True,text=True,timeout=seconds)
+    except subprocess.TimeoutExpired:
+        subprocess.run(['docker','rm','-f',name],capture_output=True)
+        raise
+    prefix='official' if official_iv else 'selfcheck'
+    (work/(prefix+'.stdout')).write_text(result.stdout)
+    (work/(prefix+'.stderr')).write_text(result.stderr)
+    if result.returncode:
+        raise RuntimeError(f'Official {task} selfcheck exited {result.returncode}: {result.stderr[-1200:]}')
+    return result.stdout
+
+
+def graph_receipt(text):
+    data = json.loads((GRAPH_TASK/'environment/data/visible.json').read_text())
+    expected = [(g['name'], g['target_k']) for g in data['instances']]
+    rows = re.findall(r'^\s*(\S+)\s+(\d+)\s+[\d.]+s\s+conflicts=\s*(\d+)\s*$', text, re.M)
+    if [(name,int(k)) for name,k,_ in rows] != expected:
+        raise ValueError('Missing, invalid or unexpected visible graph')
+    counts = {name:int(n) for name,_,n in rows}
+    total = sum(counts.values())
+    summary = re.findall(r'total conflicts over\s+(\d+)/(\d+) solved graph\(s\)\s*=\s*(\d+)',text)
+    if len(summary)!=1 or tuple(map(int,summary[0]))!=(len(expected),len(expected),total):
+        raise ValueError('Graph total differs from individual cases')
+    return dict(total_conflicts=total,per_graph=counts,direction='lower',score=-total)
+
+
+def evaluate_graph(source, work, image, seconds):
+    return graph_receipt(checked_output('graph',GRAPH_TASK,source,work,image,seconds))
+
 
 def evaluate(task,root,solver,output_dir=None):
     static_gate(task,solver.read_text(encoding='utf-8'))
@@ -198,3 +323,26 @@ def main():
     return 0 if result['valid'] else 1
 
 if __name__=='__main__':raise SystemExit(main())
+
+TDD_TASK = IV_TASK.parent/NAMES['tdd']
+
+def tdd_receipt(text):
+    import math
+    report=json.loads(text)
+    cases=report['cases']
+    expected=json.loads((TDD_TASK/'environment/data/visible_cases.json').read_text())
+    if ([r['case_id'] for r in cases]!=[r['case_id'] for r in expected] or not cases
+            or report['correct'] is not True or report['cases_passed']!=len(cases)
+            or report['cases_total']!=len(cases)):
+        raise ValueError('Incomplete TDD visible suite')
+    logs=[]
+    for r in cases:
+        peak,seconds=r['peak_tdd_nodes'],r['contraction_time_seconds']
+        if (r['correct'] is not True or not 0 <= r['planning_time_seconds'] <= 30
+                or not all(math.isfinite(x) and x>0 for x in (peak,seconds))):
+            raise ValueError('Invalid TDD case '+r['case_id'])
+        logs.append(-.75*math.log(peak)-.25*math.log(seconds))
+    return dict(score=sum(logs)/len(logs),cases=cases,metric='negative_weighted_log_visible_cost')
+
+def evaluate_tdd(source,work,image,seconds):
+    return tdd_receipt(checked_output('tdd',TDD_TASK,source,work,image,seconds))

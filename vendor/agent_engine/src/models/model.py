@@ -489,7 +489,16 @@ class OpenAIModel:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.top_p = top_p
-        self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
+        if model in ("xiaomi/mimo-v2.6-flash", "tencent/hy4-flash"):
+            base_url = os.environ.get("OPENROUTER_BASE_URL", "").rstrip("/")
+            if base_url != "https://openrouter.ai/api/v1":
+                raise ValueError("Check OPENROUTER_BASE_URL for the selected model")
+            self.api_key = os.environ.get("OPENROUTER_API_KEY")
+            if not self.api_key:
+                raise ValueError("OPENROUTER_API_KEY is required for the selected model")
+        else:
+            self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
+            base_url = os.environ.get("OPENAI_BASE_URL") or None
 
         # Token usage tracking (cumulative across all calls)
         self._cumulative_input_tokens = 0
@@ -503,9 +512,6 @@ class OpenAIModel:
         try:
             import openai
             self.openai = openai
-            # Honor OpenAI-compatible endpoints such as the DeepSeek gateway.
-            # Keep the upstream default behavior when OPENAI_BASE_URL is unset.
-            base_url = os.environ.get("OPENAI_BASE_URL") or None
             # A ten-retry, 120-second read timeout can stall one EvoMAS agent
             # for more than twenty minutes during a gateway outage. Keep the
             # SDK's own transient-error retry, but bound its cost per call.
