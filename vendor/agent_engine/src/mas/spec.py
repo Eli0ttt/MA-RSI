@@ -5,8 +5,8 @@ MAS specification using Pydantic.
 from typing import Dict, List, Any, Optional
 from pydantic import BaseModel, Field
 
-from src.agents.spec import AgentSpec
-from src.topology.routing import RoutingConfig
+from vendor.agent_engine.src.agents.spec import AgentSpec
+from vendor.agent_engine.src.topology.routing import RoutingConfig
 
 
 class ExecutionConfig(BaseModel):

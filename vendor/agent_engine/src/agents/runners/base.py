@@ -29,15 +29,3 @@ class BaseAgentRunner(ABC):
             AgentResult with execution outcome
         """
         pass
-
-    @abstractmethod
-    def create_agent(self, spec: AgentSpec) -> Any:
-        """Create an agent instance from specification.
-
-        Args:
-            spec: Agent specification
-
-        Returns:
-            Framework-specific agent instance
-        """
-        pass

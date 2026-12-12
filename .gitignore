@@ -6,19 +6,16 @@ env/experiment.env
 
 # Local task verification bundles include sealed grader inputs and truth.
 # Keep them in the working tree for Harbor; never publish them.
-rsi_exam_tasks/*/tests/
-rsi_exam_tasks/*/verifier/
+/rsi_exam_tasks/
 
-# Research results and persistent state (managed on the experiment server)
-repro/runner/outputs/
-repro/runner/state_current/
-repro/memory/
-repro/skill/
-repro/pool/
-repro/evomas_model_slots/
-*.input/
+# Disposable logs and local qualification files
+/tmp/
+
+# Research results (including archived batches on the experiment server)
+/outputs/
+
+
 *.log
-*.agent-trace.tar.zst
 
 # Python/build/editor
 __pycache__/
@@ -31,3 +28,6 @@ __pycache__/
 .DS_Store
 .vscode/
 .idea/
+
+# Generated cross-task evidence and frozen guidance
+/meta/

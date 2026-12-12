@@ -3,120 +3,51 @@ Runner for smolagents framework.
 """
 
 import logging
-import os
 import re
-import subprocess
 import sys
 import importlib.util
 from typing import Any, Dict, Optional
 from pathlib import Path
+
+from core.runtime.settings import step_limits
 
 from ..spec import AgentSpec, AgentResult
 from .base import BaseAgentRunner
 
 logger = logging.getLogger(__name__)
 
-# Path to WorkBench custom prompts
-# __file__ is in src/agents/runners/smolagents.py
-# Need to go up 3 levels to src/, then into prompts/templates/workbench
-WORKBENCH_PROMPT_PATH = Path(__file__).parent.parent.parent / "prompts" / "templates" / "workbench"
-
 try:
-    from smolagents import CodeAgent, ToolCallingAgent, PythonInterpreterTool
+    from smolagents import CodeAgent
     SMOLAGENTS_AVAILABLE = True
 except ImportError:
     logger.warning("smolagents not available")
     SMOLAGENTS_AVAILABLE = False
     CodeAgent = None
-    ToolCallingAgent = None
-    PythonInterpreterTool = None
+
+
+def reached_step_limit(agent, budget, error=None):
+    if error is not None:
+        # The SDK can raise while generating its fallback answer, before it writes the limit event.
+        if type(error).__name__ == "AgentMaxStepsError" or getattr(agent, "step_number", 0) > budget:
+            return True
+    memory = getattr(agent, "memory", None)
+    return any(
+        type(getattr(step, "error", None)).__name__ == "AgentMaxStepsError"
+        for step in getattr(memory, "steps", ())
+    )
 
 
 class SmolagentsRunner(BaseAgentRunner):
     """Runner for smolagents framework (CodeAgent, ToolCallingAgent)."""
 
-    def __init__(self):
+    def __init__(self, output_dir, task_root, task, terminal):
         """Initialize smolagents runner."""
+        self.output_dir = output_dir
+        self.task_root = task_root
+        self.task = task
+        self.terminal = terminal
         if not SMOLAGENTS_AVAILABLE:
             logger.warning("smolagents not available, runner will fail")
-
-    def _extract_repo_path(self, task: str) -> Optional[Path]:
-        """Extract repository path from SWE-bench task query."""
-        match = re.search(r'Repository:\s*(/[^\s\n]+)', task)
-        if match:
-            return Path(match.group(1))
-        return None
-
-    def _is_swebench_task(self, task: str) -> bool:
-        """Check if this is a SWE-bench task."""
-        return "Repository:" in task and "diff --git" in task
-
-    def _reset_repo(self, repo_path: Path):
-        """Reset repository to clean state."""
-        try:
-            subprocess.run(
-                ["git", "reset", "--hard"],
-                cwd=str(repo_path),
-                capture_output=True,
-                timeout=30
-            )
-            subprocess.run(
-                ["git", "clean", "-fd"],
-                cwd=str(repo_path),
-                capture_output=True,
-                timeout=30
-            )
-        except Exception as e:
-            logger.warning(f"Failed to reset repo {repo_path}: {e}")
-
-    def create_agent(self, spec: AgentSpec) -> Any:
-        """Create a smolagents agent from specification.
-
-        Args:
-            spec: Agent specification
-
-        Returns:
-            smolagents agent instance (CodeAgent or ToolCallingAgent)
-        """
-        if not SMOLAGENTS_AVAILABLE:
-            raise ImportError("smolagents is not available")
-
-        # Import model loader
-        from src.models import get_model
-
-        # Prepare model parameters
-        model_params = {
-            "max_tokens": spec.max_tokens,
-            "temperature": spec.temperature
-        }
-
-        # Add device parameter if specified (for local models)
-        if spec.device is not None:
-            model_params["device"] = spec.device
-            logger.info(f"Using device: {spec.device} for model {spec.model_id}")
-
-        # Load the model
-        model = get_model(spec.model_id, **model_params)
-
-        # Determine agent class
-        agent_class = CodeAgent
-        if spec.agent_type == "ToolCallingAgent":
-            agent_class = ToolCallingAgent
-        elif spec.agent_type == "CodeAgent":
-            agent_class = CodeAgent
-        else:
-            logger.warning(f"Unknown agent type {spec.agent_type}, defaulting to CodeAgent")
-            agent_class = CodeAgent
-
-        # Create agent
-        agent = agent_class(
-            tools=spec.tools if spec.tools else [],
-            model=model.smolagents_model,
-            additional_authorized_imports=["src.models", "src.tools", "numpy", "numpy.random", "numpy.linalg", "math", "statistics"]
-        )
-
-        logger.info(f"Created {spec.agent_type} for agent {spec.id}")
-        return agent
 
     def run(self, spec: AgentSpec, task: str, context: Optional[Dict[str, Any]] = None) -> AgentResult:
         """Run a smolagents agent.
@@ -129,18 +60,14 @@ class SmolagentsRunner(BaseAgentRunner):
         Returns:
             AgentResult with execution outcome
         """
-        # Check if this is a SWE-bench task
-        repo_path = self._extract_repo_path(task)
-        is_swebench = repo_path is not None and repo_path.exists()
-
-        if is_swebench:
-            logger.info(f"Detected SWE-bench task with repository: {repo_path}")
-            # Reset repo to clean state before running
-            self._reset_repo(repo_path)
-
+        if not SMOLAGENTS_AVAILABLE:
+            raise ImportError("smolagents is not available")
+        model = None
+        agent = None
+        budget = step_limits()["writer" if spec.id == self.terminal else "agent"]
         try:
             # Import model loader
-            from src.models import get_model
+            from vendor.agent_engine.src.models.model import get_model
 
             # Prepare model parameters
             model_params = {
@@ -156,217 +83,23 @@ class SmolagentsRunner(BaseAgentRunner):
             # Load the model
             model = get_model(spec.model_id, **model_params)
 
-            # Create the agent (CodeAgent or ToolCallingAgent)
-            agent_class = CodeAgent
-            if spec.agent_type == "ToolCallingAgent":
-                agent_class = ToolCallingAgent
-            elif spec.agent_type == "CodeAgent":
-                agent_class = CodeAgent
-            else:
-                logger.warning(f"Unknown agent type {spec.agent_type}, defaulting to CodeAgent")
-                agent_class = CodeAgent
+            from vendor.agent_engine.src.tools.research import make_tool
 
-            # Determine which tools to use
-            tools_to_use = []
-
-            # For SWE-bench tasks, add file reading tools
-            if is_swebench:
-                try:
-                    from smolagents import tool
-
-                    @tool
-                    def read_file(file_path: str) -> str:
-                        """
-                        Read the contents of a file from the repository.
-
-                        Args:
-                            file_path: Path to the file relative to repository root, or absolute path
-
-                        Returns:
-                            The contents of the file as a string
-                        """
-                        try:
-                            # Handle both relative and absolute paths
-                            if file_path.startswith('/'):
-                                full_path = Path(file_path)
-                            else:
-                                full_path = repo_path / file_path
-
-                            if not full_path.exists():
-                                return f"Error: File not found: {file_path}"
-
-                            with open(full_path, 'r', encoding='utf-8', errors='replace') as f:
-                                return f.read()
-                        except Exception as e:
-                            return f"Error reading file: {str(e)}"
-
-                    @tool
-                    def list_files(directory: str = ".") -> str:
-                        """
-                        List files in a directory of the repository.
-
-                        Args:
-                            directory: Directory path relative to repository root (default: root)
-
-                        Returns:
-                            List of files and directories
-                        """
-                        try:
-                            if directory.startswith('/'):
-                                dir_path = Path(directory)
-                            else:
-                                dir_path = repo_path / directory
-
-                            if not dir_path.exists():
-                                return f"Error: Directory not found: {directory}"
-
-                            items = []
-                            for item in sorted(dir_path.iterdir()):
-                                if item.name.startswith('.'):
-                                    continue
-                                prefix = "[DIR] " if item.is_dir() else "[FILE]"
-                                items.append(f"{prefix} {item.name}")
-
-                            return "\n".join(items[:100])  # Limit to 100 items
-                        except Exception as e:
-                            return f"Error listing directory: {str(e)}"
-
-                    @tool
-                    def search_in_files(pattern: str, file_glob: str = "*.py") -> str:
-                        """
-                        Search for a pattern in files matching the glob pattern.
-
-                        Args:
-                            pattern: Text pattern to search for
-                            file_glob: Glob pattern for files to search (default: *.py)
-
-                        Returns:
-                            Matching lines with file paths and line numbers
-                        """
-                        try:
-                            import fnmatch
-                            results = []
-                            for file_path in repo_path.rglob(file_glob):
-                                if '.git' in str(file_path):
-                                    continue
-                                try:
-                                    with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
-                                        for i, line in enumerate(f, 1):
-                                            if pattern.lower() in line.lower():
-                                                rel_path = file_path.relative_to(repo_path)
-                                                results.append(f"{rel_path}:{i}: {line.strip()}")
-                                                if len(results) >= 50:
-                                                    return "\n".join(results) + "\n... (truncated)"
-                                except:
-                                    pass
-                            return "\n".join(results) if results else f"No matches found for '{pattern}'"
-                        except Exception as e:
-                            return f"Error searching: {str(e)}"
-
-                    tools_to_use.extend([read_file, list_files, search_in_files])
-                    logger.info(f"Added SWE-bench file tools for repository: {repo_path}")
-                except Exception as e:
-                    logger.warning(f"Failed to create SWE-bench tools: {e}")
-
-            if spec.tools:
-                for tool_spec in spec.tools:
-                    # Check if it's a WorkBench tool
-                    if tool_spec == "workbench_email":
-                        from src.tools.workbench_tools_email import get_all_email_tools
-                        tools_to_use.extend(get_all_email_tools())
-                        logger.info(f"Loaded {len(get_all_email_tools())} WorkBench email tools for agent {spec.id}")
-                    elif tool_spec == "workbench_calendar":
-                        from src.tools.workbench_tools_calendar import get_all_calendar_tools
-                        tools_to_use.extend(get_all_calendar_tools())
-                        logger.info(f"Loaded {len(get_all_calendar_tools())} WorkBench calendar tools for agent {spec.id}")
-                    elif tool_spec == "workbench_analytics":
-                        from src.tools.workbench_tools_all import get_all_analytics_tools
-                        tools_to_use.extend(get_all_analytics_tools())
-                        logger.info(f"Loaded {len(get_all_analytics_tools())} WorkBench analytics tools for agent {spec.id}")
-                    elif tool_spec == "workbench_project_management":
-                        from src.tools.workbench_tools_all import get_all_project_management_tools
-                        tools_to_use.extend(get_all_project_management_tools())
-                        logger.info(f"Loaded {len(get_all_project_management_tools())} WorkBench project_management tools for agent {spec.id}")
-                    elif tool_spec == "workbench_customer_relationship_manager":
-                        from src.tools.workbench_tools_all import get_all_crm_tools
-                        tools_to_use.extend(get_all_crm_tools())
-                        logger.info(f"Loaded {len(get_all_crm_tools())} WorkBench CRM tools for agent {spec.id}")
-                    elif tool_spec == "workbench_multi_domain":
-                        # Multi-domain uses all tools
-                        from src.tools.workbench_tools_email import get_all_email_tools
-                        from src.tools.workbench_tools_calendar import get_all_calendar_tools
-                        from src.tools.workbench_tools_all import (
-                            get_all_analytics_tools, get_all_project_management_tools,
-                            get_all_crm_tools, get_all_company_directory_tools
-                        )
-                        tools_to_use.extend(get_all_email_tools())
-                        tools_to_use.extend(get_all_calendar_tools())
-                        tools_to_use.extend(get_all_analytics_tools())
-                        tools_to_use.extend(get_all_project_management_tools())
-                        tools_to_use.extend(get_all_crm_tools())
-                        tools_to_use.extend(get_all_company_directory_tools())
-                        logger.info(f"Loaded all {len(tools_to_use)} WorkBench tools for multi-domain agent {spec.id}")
-                    elif tool_spec in {"python_code_interpreter", "python_interpreter"}:
-                        if PythonInterpreterTool is None:
-                            raise RuntimeError(
-                                "python_code_interpreter requested, "
-                                "but smolagents is unavailable"
-                            )
-
-                        tools_to_use.append(
-                            PythonInterpreterTool(
-                                authorized_imports=[
-                                    "numpy",
-                                    "math",
-                                    "statistics",
-                                ],
-                                timeout_seconds=30,
-                            )
-                        )
-                        logger.info(
-                            "Loaded PythonInterpreterTool for agent %s",
-                            spec.id,
-                        )
-                    elif tool_spec in {"research_read_context", "research_read_public",
-                                       "research_read_feedback", "research_read_trace",
-                                       "research_read_history", "research_write_candidate",
-                                       "research_preflight", "research_probe_candidate"}:
-                        subset_root = getattr(self, "subset_tool_root", None)
-                        bbo_root = getattr(self, "bbo_tool_root", None)
-                        if subset_root is not None and bbo_root is None:
-                            from src.tools.subset_generation import make_tool
-                            tools_to_use.append(make_tool(tool_spec, Path(subset_root), spec.id,
-                                getattr(self, "subset_task_root", None),
-                                getattr(self, "subset_task_name", None)))
-                        elif bbo_root is not None and subset_root is None:
-                            from src.tools.bbo_generation import make_tool
-                            tools_to_use.append(make_tool(tool_spec, Path(bbo_root), spec.id,
-                                getattr(self, "bbo_eval_container", None)))
-                        else:
-                            raise RuntimeError("Exactly one task tool backend must be configured")
-                    else:
-                        raise ValueError(
-                            f"Unsupported tool {tool_spec!r} "
-                            f"for agent {spec.id}; refusing silent ignore"
-                        )
+            tools_to_use = [make_tool(tool, self.output_dir, spec.id,
+                                      self.task_root, self.task, self.terminal)
+                            for tool in spec.tools]
 
             # Only the active public task may add its officially shipped modules.
-            public_task = getattr(self, "subset_task_name", None)
+            public_task = self.task
             authorized = ["json", "numpy", "numpy.random", "numpy.linalg", "math", "statistics"]
-            if public_task == "qec":
-                authorized += [name for name in ("scipy", "stim", "pymatching")
-                               if importlib.util.find_spec(name) is not None]
-            elif public_task == "graph":
-                methods = Path(self.subset_task_root) / "environment/methods/main"
+            if public_task == "graph":
+                methods = Path(self.task_root) / "environment/methods/main"
                 if str(methods) not in sys.path:
                     sys.path.insert(0, str(methods))
                 if importlib.util.find_spec("gc_lib") is not None:
                     authorized.append("gc_lib")
-            budget = (int(os.environ.get("SUBSET_AGENT_MAX_STEPS", "24"))
-                      if public_task in ("inventory", "graph", "qec") else 45)
-            if not 8 <= budget <= 50:raise ValueError("SUBSET_AGENT_MAX_STEPS must be 8..50")
             logger.info("CodeAgent task=%s max_steps=%s imports=%s", public_task or "bbo", budget, authorized)
-            agent = agent_class(
+            agent = CodeAgent(
                 tools=tools_to_use,
                 model=model.smolagents_model,
                 max_steps=budget,
@@ -375,13 +108,6 @@ class SmolagentsRunner(BaseAgentRunner):
 
             # Build full prompt with context
             full_prompt = task
-
-            # Check if this is a WorkBench task (needs special instructions)
-            is_workbench = any(t.startswith("workbench_") for t in (spec.tools or []))
-            if is_workbench:
-                workbench_instructions = self._get_workbench_instructions()
-                if workbench_instructions:
-                    full_prompt = workbench_instructions + "\n\n" + full_prompt
 
             if context and context.get('reports'):
                 full_prompt += "\n\nContext from other agents:\n"
@@ -399,6 +125,12 @@ class SmolagentsRunner(BaseAgentRunner):
             if not isinstance(content, str):
                 content = str(content)
 
+            hit_limit = reached_step_limit(agent, budget)
+            if hit_limit:
+                logger.warning("CodeAgent reached max_steps=%s agent=%s", budget, spec.id)
+                # Smolagents can return a fallback API error as ordinary answer text.
+                if model.last_request_error is not None:
+                    raise model.last_request_error
             # Check if content is empty or None
             if not content or content.strip() == "":
                 logger.warning(f"Agent {spec.id} returned empty content - treating as failure")
@@ -407,7 +139,7 @@ class SmolagentsRunner(BaseAgentRunner):
                     content="",
                     success=False,
                     error="Agent returned empty response - execution may have failed",
-                    metadata={'agent_type': spec.agent_type}
+                    metadata=dict(agent_type=spec.agent_type, max_steps=budget, max_steps_reached=hit_limit)
                 )
 
             logger.info(f"Agent {spec.id} completed successfully with {len(content)} chars")
@@ -418,7 +150,9 @@ class SmolagentsRunner(BaseAgentRunner):
             # Build metadata with token usage
             metadata = {
                 'agent_type': spec.agent_type,
-                'model_id': spec.model_id
+                'model_id': spec.model_id,
+                'max_steps': budget,
+                'max_steps_reached': hit_limit
             }
 
             # Add token usage if available
@@ -442,36 +176,11 @@ class SmolagentsRunner(BaseAgentRunner):
                 content="",
                 success=False,
                 error=str(e),
-                metadata={'agent_type': spec.agent_type}
+                metadata=dict(model.get_cumulative_token_usage() if model is not None else {},
+                              agent_type=spec.agent_type, max_steps=budget,
+                              max_steps_reached=reached_step_limit(agent, budget, e),
+                              error_type=type(getattr(model, 'last_request_error', None) or e).__name__)
             )
-        finally:
-            # For SWE-bench: reset repo to clean state after running
-            if is_swebench:
-                self._reset_repo(repo_path)
-
-    def _get_workbench_instructions(self) -> Optional[str]:
-        """
-        Load WorkBench evaluation instructions to prepend to task.
-
-        Returns:
-            Instructions string or None if file not found
-        """
-        try:
-            instructions_file = WORKBENCH_PROMPT_PATH / "system_prompt.txt"
-
-            if not instructions_file.exists():
-                logger.warning(f"WorkBench instructions file not found: {instructions_file}")
-                return None
-
-            with open(instructions_file, 'r') as f:
-                instructions = f.read()
-
-            logger.info("Loaded WorkBench evaluation instructions")
-            return instructions
-
-        except Exception as e:
-            logger.warning(f"Failed to load WorkBench instructions: {e}")
-            return None
 
     def _extract_token_usage_from_agent(self, agent, model_id: str) -> Optional[Dict[str, int]]:
         """
