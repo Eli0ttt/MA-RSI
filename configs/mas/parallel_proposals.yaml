@@ -1,96 +1,83 @@
 name: parallel_proposals
-description: Two independent proposals, comparative review, and implementation.
+description: Two competing designs, comparative verification and a writer with direct access to both designs.
 backend: smolagents
 agents:
   proposal:
     id: proposal
-    role: processor
+    role: algorithm_designer
     agent_type: CodeAgent
     model_id: ${START_MODEL}
-    tools:
-    - research_read_context
-    - research_read_public
-    - research_read_history
-    - research_write_candidate
-    - research_preflight
-    - research_read_feedback
-    - research_read_trace
-    - research_probe_candidate
-    prompt: Propose an implementable method grounded in the official task interface.
-      Identify one assumption and a visible check that could disprove it.
+    tools: &research_tools
+      - research_read_context
+      - research_read_public
+      - research_read_history
+      - research_read_feedback
+      - research_read_trace
+      - research_find
+      - research_diff
+      - research_edit_candidate
+      - research_write_candidate
+      - research_preflight
+      - research_probe_candidate
+    prompt: >-
+      Inspect the current implementation and metric. Trace how the main decision is made.
+      Locate the limiting operation using a receipt or concrete code. Give the writer a
+      precise algorithm, the affected functions, pseudocode, resource estimate and a
+      measurable prediction. Flag an already implemented plan. Keep the report concise.
     temperature: 0.3
     max_tokens: 4096
   alternative:
     id: alternative
-    role: processor
+    role: independent_algorithm_researcher
     agent_type: CodeAgent
-    model_id: ${START_MODEL}
-    tools:
-    - research_read_context
-    - research_read_public
-    - research_read_history
-    - research_write_candidate
-    - research_preflight
-    - research_read_feedback
-    - research_read_trace
-    - research_probe_candidate
-    prompt: Independently propose a different implementable method. State its tradeoff
-      and one visible test of its assumptions.
-    temperature: 0.3
+    model_id: ${MAS_PARTNER_MODEL}
+    tools: *research_tools
+    prompt: >-
+      Derive an independent competing approach from the task objective and budget.
+      Change a structural assumption instead of merely tuning a constant. Describe the
+      competing state representation or decision rule, its cost, when it should win,
+      and a counterexample. If a trial is registered, identify a condition that would
+      justify switching routes and a fallback preserving the public interface.
+    temperature: 0.5
     max_tokens: 4096
   review:
     id: review
-    role: judge
+    role: comparative_reviewer
     agent_type: CodeAgent
     model_id: ${START_MODEL}
-    tools:
-    - research_read_context
-    - research_read_public
-    - research_read_history
-    - research_write_candidate
-    - research_preflight
-    - research_read_feedback
-    - research_read_trace
-    - research_probe_candidate
-    prompt: Review the upstream proposal or proposals against the task contract. Identify
-      a concrete failure condition, cite the relevant upstream statement, and specify
-      a public check.
-    temperature: 0.3
+    tools: *research_tools
+    prompt: >-
+      Compare the two upstream designs with the registered experiment and actual parent.
+      Cite both reports. Test one disputed assumption against the public contract or a
+      small counterexample. Select a route, explain why the other loses, preserve any
+      useful safeguard, and give the writer one discriminating test and budget check.
+      Distinguish measured results from predictions. If rewired, identify missing evidence
+      and review only available material. Do not implement the solver.
+    temperature: 0.2
     max_tokens: 4096
   writer:
     id: writer
-    role: aggregator
+    role: solver_implementer
     agent_type: CodeAgent
-    model_id: ${START_MODEL}
-    tools:
-    - research_read_context
-    - research_read_public
-    - research_read_history
-    - research_write_candidate
-    - research_preflight
-    - research_read_feedback
-    - research_read_trace
-    - research_probe_candidate
-    prompt: Deliver the complete method at the official entry point. Use the upstream
-      evidence, identify which suggestions you accepted or rejected and why, and check
-      the resulting implementation.
+    model_id: ${MAS_PARTNER_MODEL}
+    tools: *research_tools
+    prompt: >-
+      Check the review against original proposals and parent. Explain any disagreement.
+      Implement one coherent solution. Follow the registered experiment where feasible,
+      explaining any deviation. For local changes edit unique spans, inspect the diff
+      and confirm the modified path is reachable. For a redesign write the full source.
+      Commit early, preflight and run the available bounded probe on the final bytes.
+      Repair failures and report the actual change, checks, unresolved risks and rejected option.
     temperature: 0.3
     max_tokens: 4096
 topology:
   reports_to:
-    proposal:
-    - review
-    - writer
-    alternative:
-    - review
-    - writer
-    review:
-    - writer
+    proposal: [review, writer]
+    alternative: [review, writer]
+    review: [writer]
 execution:
   parallel_workers: true
   max_retries: 0
 applicability:
-  task_types:
-  - public_solver
-  strengths: Open search problems with credible alternative solver designs and inexpensive
-    public comparison.
+  task_types: [public_solver]
+  strengths: Budgeted algorithm design where competing approaches benefit from comparative review before implementation.

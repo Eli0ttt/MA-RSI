@@ -5,7 +5,7 @@ import re
 
 import yaml
 
-from core.evaluation.tasks import TRAIN_TASKS
+from core.evaluation.tasks import TRAIN_TASKS, TEST_TASKS
 from core.experience.observation import read, rows
 from core.paths import MANIFEST, STARTING_MAS
 from core.runtime.layout import run_key, train_runs
@@ -22,14 +22,14 @@ FEATURES = {
     'tdd': ('discrete', 'budgeted_search'),
 }
 TAGS = {'public_solver', *(tag for tags in FEATURES.values() for tag in tags)}
-SCHEMA = 'train-experience-v1'
+SCHEMA = 'train-experience-v2'
 
 
 def tags(task):
-    return {'public_solver', *FEATURES[task]}
+    return {'public_solver', *FEATURES.get(task,())}
 
 
-def load_memory(path, revision, task, profile):
+def load_memory(path, revision, task, profile, template_dir=STARTING_MAS/'learned'):
     doc = read(path)
     sources = doc.get('source_tasks')
     if (doc.get('schema') != SCHEMA or doc.get('revision') != revision or doc.get('profile') != profile
@@ -40,7 +40,14 @@ def load_memory(path, revision, task, profile):
         if len(support)<2 or not support <= set(sources):
             raise ValueError('Transfer entry lacks support from distinct source tasks')
     for item in doc['templates']:
-        config = item['config']
+        digest=item.get('sha256','')
+        if not re.fullmatch('[0-9a-f]{64}',digest):
+            raise ValueError('Invalid template digest')
+        data=(template_dir/(digest+'.yaml')).read_bytes()
+        if sha(data)!=digest:
+            raise ValueError('Changed MAS template')
+        config=yaml.safe_load(data)
+        item['config']=config
         clean = sanitized(config)
         if (clean is None or config['name']!=clean['name']
                 or config_identity(config)!=config_identity(clean)
@@ -55,7 +62,7 @@ def selected_skills(run, protocol):
     path = run/'input/transfer_memory.json'
     if sha(path.read_bytes()) != protocol['frozen_memory_sha256']:
         raise ValueError('Frozen experience changed')
-    doc = load_memory(path, protocol['revision'], protocol['task'], protocol['profile'])
+    doc = read(path)
     applicable = [s for s in doc['skills'] if s['applies_to'] in tags(protocol['task'])]
     return [{key:s[key] for key in ('applies_to','situation','action','check','boundary')}
             for s in sorted(applicable, key=lambda row:row['applies_to']=='public_solver')[:4]]
@@ -96,6 +103,7 @@ def sanitized(config):
 
 
 def evidence_for_batch(batch, profile, revision):
+    from core.experience.observation import evidence
     records, sources, candidates = {}, set(), defaultdict(dict)
     for run in train_runs(batch, profile):
         protocol = read_protocol(run)
@@ -104,25 +112,61 @@ def evidence_for_batch(batch, profile, revision):
                 or protocol['revision']!=revision):
             continue
         events = rows(run/'events.jsonl')
+        if not (run/'public_selection.json').is_file() or read(run/'public_selection.json').get('status')!='frozen':
+            continue
+        rechecks={e['label']:e['valid'] for e in events if e['event']=='public_recheck' and e['kind']=='final'}
+        final_rows={v['label']:v for v in read(run/'public_selection.json').get('ranking',[])}
+        pairs={e['treatment']:e['conclusion'] for e in events if e['event']=='matched_regeneration' and e.get('matched_history')}
+        assessments={e['label']:e for e in events if e['event']=='prediction_assessed'}
         sources.add(task)
         proposals = {e['label']:e for e in events if e['event']=='proposed'}
         observations = {e['label']:e for e in events if e['event']=='local_observation'}
         finished = {e['label']:e for e in events if e['event']=='attempt_finished'}
         for label, row in finished.items():
+            receipt, _, _ = evidence(run,label)
+            if any(row.get(key)!=value for key,value in receipt.items()):
+                raise ValueError('Receipt mismatch before transfer')
             proposal, obs = proposals.get(label,{}), observations.get(label,{})
+            assessment=assessments.get(label,{})
+            implementation=assessment.get('implementation') or {}
+            prediction=proposal.get('prediction',{})
             effects = [entry['kind'] for entry in obs.get('signals',[])]
             if row.get('failed_stage') and not effects:
                 effects.append(row['failed_stage']+'_failed')
-            observation = dict(features=sorted(tags(task)), action=proposal.get('kind','initial'),
-                 outcome='usable' if row['counted'] else 'duplicate' if row['valid'] else 'failed',
+            observation = dict(final_recheck=rechecks.get(label),features=sorted(tags(task)), action=proposal.get('kind','initial'),
+                 topology_mode=proposal.get('topology_mode'),
+                 changed_fields=sorted({item['field'].split('.')[-1] for item in proposal.get('diff',[])
+                                        if item['field'].split('.')[-1] in ('model_id','prompt')}),
+                 handoff_count=len(obs.get('delivery_facts',[])),
+                 clipped_count=sum(bool(e['truncated']) for e in obs.get('delivery_facts',[])),
+                 outcome='failed_recheck' if rechecks.get(label) is False else 'usable' if row['counted'] else 'duplicate' if row['valid'] else 'failed',
                  signals=sorted(set(effects)),
                  handoffs=[dict(source=e['source'],target=e['target'],clipped=e['truncated'],cited=e['referenced'])
                            for e in obs.get('delivery_facts',[])[:8]
                            if e['source'] in {'proposal','alternative','review','revision','writer','check'}
                            and e['target'] in {'proposal','alternative','review','revision','writer','check'}],
                  anchored_adoption=obs.get('adoption') is True,
+                 citation_status=obs.get('status'),scope=implementation.get('scope','unknown'),
+                 final_probe=implementation.get('final_probe'),probe_type=implementation.get('probe_type'),
+                 sampled_lines=implementation.get('sampled_lines'),
+                 process_met=assessment.get('local_prediction_met') if prediction.get('local_test')!='valid_distinct' else None,
+                 process_test=str(prediction.get('local_test','')).split('/')[0],
+                 behavior_verified=implementation.get('behavior_verified'),
+                 alternative=str(prediction.get('alternative','')).split('/')[0],
                  score_effect=None)
-            delta = obs.get('score_delta')
+            delta = assessment.get('score_delta',obs.get('score_delta'))
+            if proposal and (not row['counted'] or (assessment.get('comparison') or {}).get('unstable')):
+                delta=None
+            observation['paired_result']=pairs.get(label)
+            final=final_rows.get(label)
+            base=final_rows.get(proposal.get('parent'))
+            if delta is not None and final and base:
+                if (final.get('exclusion') or base.get('exclusion') or
+                        abs(final['score']-base['score']) <= (final['spread']+base['spread'])/2
+                        and final['spread']+base['spread']>0):
+                    delta=None
+                else:
+                    delta=final['score']-base['score']
             if delta is not None:
                 band = protocol['tie_band']
                 observation['score_effect'] = 'up' if delta>band else 'down' if delta<-band else 'flat'
@@ -138,9 +182,10 @@ def evidence_for_batch(batch, profile, revision):
         initial = [e['metric'] for label,e in finished.items() if label not in proposals and e['valid']]
         if not initial or winner['public_score'] <= max(initial)+protocol['tie_band']:
             continue
-        from core.experience.observation import evidence
         receipt, config, _ = evidence(run,winner['label'])
         if not receipt['valid'] or receipt['config_sha256'] != winner['config_sha256']:
+            continue
+        if any(e['config_identity']==receipt['config_identity'] for k,e in finished.items() if k not in proposals):
             continue
         clean = sanitized(config)
         if clean:
@@ -154,7 +199,9 @@ def consolidate(records):
 
     packet = {key:row['observed'] for key,row in records.items()}
     message = (
-        'Induce reusable workflow skills for finding a good multi-agent configuration. Compare positive and negative '
+        'Extract reusable experiment-design, failure-diagnosis, verification and MAS selection routines. '
+        'An edited scope or a passing interface probe never proves an intended behavior. '
+        'Distinguish failure to implement from a negative result. Compare positive and negative '
         'examples and identical versus effective changes. Suggest practical routines, only where the evidence warrants '
         'them. Preserve uncertainty and boundary conditions. Do not infer causal or model-wide performance from '
         'observational outcomes. Exclude source task names, solutions, data, scores, and model identifiers. '
@@ -173,7 +220,7 @@ def grounded_skills(raw, records):
     fields = ('situation','action','check','boundary')
     skills = []
     from core.runtime.providers import catalog
-    blocked = {*(path.name for path in TRAIN_TASKS.values()), *(model for models in catalog().values() for model in models)}
+    blocked = {*TRAIN_TASKS,*TEST_TASKS,*(path.name for path in [*TRAIN_TASKS.values(),*TEST_TASKS.values()]), *(model for models in catalog().values() for model in models)}
     names = re.compile(r'(?<!\w)(?:'+'|'.join(map(re.escape,sorted(blocked)))+r')(?!\w)',re.I)
     for row in raw[:6]:
         if not isinstance(row,dict) or row.get('applies_to') not in TAGS:
@@ -200,8 +247,8 @@ def build(batch, out, profile, extractor=consolidate, template_dir=STARTING_MAS/
     records,sources,candidates = evidence_for_batch(batch, profile, revision)
     if out.exists():
         raise FileExistsError(f'Choose a new filename to keep the previous experience frozen: {out}')
-    if not records:
-        raise ValueError('No completed attempts in the requested Train batch/profile')
+    if len(sources)<2:
+        raise ValueError('Need at least two distinct frozen Train tasks for transfer')
     templates = []
     for name,support in sorted(candidates.items()):
         if len(support)<2:
@@ -213,7 +260,8 @@ def build(batch, out, profile, extractor=consolidate, template_dir=STARTING_MAS/
             continue
         clean['description'] = 'Evolved collaboration pattern observed to improve on the initial configuration on multiple Train tasks.'
         clean['applicability'] = dict(task_types=coverage, strengths='Publicly scored solvers with a bounded search or policy loop.')
-        templates.append(dict(config=clean,support=[value[1] for value in support.values()]))
+        data=yaml.safe_dump(clean,sort_keys=True).encode()
+        templates.append((data,dict(sha256=sha(data),support=[value[1] for value in support.values()])))
     keys = list(records)
     # Balanced retention keeps each source represented when a large batch is compressed.
     selected = {}
@@ -224,15 +272,19 @@ def build(batch, out, profile, extractor=consolidate, template_dir=STARTING_MAS/
                    or records[key]['observed']['score_effect']=='down']
         for key in [*adverse[:4],*recent[-12:]]:
             selected[key] = records[key]
-    skills = grounded_skills(extractor(selected),selected) if len(sources)>=2 else []
+    skills = grounded_skills(extractor(selected),selected)
     doc = dict(schema=SCHEMA,revision=revision,profile=profile,source_tasks=sorted(sources),
-               skills=skills,templates=templates)
+               skills=skills,templates=[ref for _,ref in templates])
     out.parent.mkdir(parents=True,exist_ok=True)
     if templates:
         template_dir.mkdir(parents=True,exist_ok=True)
-        for item in templates:
-            config = item['config']
-            path = template_dir/(config['name']+'.yaml')
-            path.write_text(yaml.safe_dump(config,sort_keys=False))
+        for data,ref in templates:
+            path=template_dir/(ref['sha256']+'.yaml')
+            if path.exists():
+                if path.read_bytes()!=data:
+                    raise ValueError('Conflicting learned template')
+            else:
+                with path.open('xb') as stream:
+                    stream.write(data)
     write_json(out,doc)
     return doc

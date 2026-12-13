@@ -333,6 +333,9 @@ def graph_receipt(text):
     expected = [(g['name'], g['target_k']) for g in data['instances']]
     rows = re.findall(r'^\s*(\S+)\s+(\d+)\s+[\d.]+s\s+conflicts=\s*(\d+)\s*$', text, re.M)
     if [(name,int(k)) for name,k,_ in rows] != expected:
+        killed=re.findall(r'^\s*(\S+)\s+\d+\s+[\d.]+s\s+\*+ KILLED',text,re.M)
+        if killed:
+            raise ValueError('Public instance exceeded evaluator time limit: '+', '.join(killed))
         raise ValueError('Missing, invalid or unexpected visible graph')
     counts = {name:int(n) for name,_,n in rows}
     total = sum(counts.values())

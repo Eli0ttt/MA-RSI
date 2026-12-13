@@ -14,7 +14,7 @@ from core.runtime.providers import model_pool as experiment_pool, resolve, seed_
 
 TOOLS={'research_read_context','research_read_public','research_read_feedback',
        'research_read_trace','research_read_history','research_write_candidate',
-       'research_preflight','research_probe_candidate'}
+       'research_preflight','research_probe_candidate','research_find','research_edit_candidate','research_diff'}
 
 def validate_yaml(source, model_pool=None):
  from vendor.agent_engine.src.mas.spec import MasSpec
@@ -35,7 +35,7 @@ def validate_yaml(source, model_pool=None):
  for aid,a in agents.items():
   if a.id!=aid or a.agent_type!='CodeAgent' or resolve(a.model_id).id not in models or a.backend not in (None, 'smolagents'):
    raise ValueError(f'Invalid role/model for {aid}')
-  if set(a.tools)!=TOOLS or len(a.tools)!=len(TOOLS):raise ValueError(f'Expected all eight research tools for {aid}')
+  if set(a.tools)!=TOOLS or len(a.tools)!=len(TOOLS):raise ValueError(f'Expected the complete research tool set for {aid}')
   if not a.prompt.strip():raise ValueError(f'Empty prompt for {aid}')
  return spec,terminal[0]
 
@@ -68,7 +68,9 @@ def require_research_backend():
   from vendor.agent_engine.src.agents.runners.smolagents import SMOLAGENTS_AVAILABLE
   if not all((CodeAgent,Tool,ToolCallingAgent,ChatMessage,MessageRole,TokenUsage)) or not SMOLAGENTS_AVAILABLE:
    raise ImportError('CodeAgent runner unavailable')
-  from vendor.agent_engine.src.tools.research import CATALOG
+  from vendor.agent_engine.src.tools.research import CATALOG, FACTORIES
+  if set(CATALOG)!=TOOLS or set(FACTORIES)!=TOOLS:
+   raise RuntimeError('Research tools do not match the configured runner')
  except ImportError as exc:
   raise RuntimeError(f'Research backend unavailable under {sys.executable}: {exc}. '
                      'Install smolagents==1.26.0 in this Python environment.') from exc
@@ -86,24 +88,48 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False):
  artifact=ENTRY.get(task,'solver.py')
  starter=(task_root/'environment/methods/main'/artifact).read_text(encoding='utf8')
  instruction=(task_root/'instruction.md').read_text(encoding='utf8')
- (workspace/'instruction.md').write_text(instruction)
  if not (output_dir/'history_index.json').is_file():
   raise ValueError('Missing run-local history index')
+ experiment_file = output_dir/'experiment.json'
+ experiment = json.loads(experiment_file.read_text()) if experiment_file.is_file() else None
+ parent_source = None
+ if experiment:
+  parent = experiment['parent']
+  if not re.fullmatch(r'attempt_\d+', parent) or not any(row['label']==parent and row['valid'] for row in history):
+   raise ValueError('Experiment requires a verified same-run parent')
+  parent_source = (output_dir.parent/parent/'candidate_solver.py').read_text(encoding='utf8')
  for aid in spec.agents:
   p=workspace/aid;p.mkdir(exist_ok=True)
-  (p/'candidate.py').write_text(starter)
- # One official starter per new task/session; previous-run solver never appears here.
- prompt=(f'Official RSI-Exam {task} research instruction:\n{instruction}\n'
-         'Read research_read_history(item=\'summary\') when available for the current run memory. '
+  (p/'candidate.py').write_text(parent_source if parent_source is not None else starter)
+ from core.runtime.requests import remaining_time
+ import math
+ remaining=remaining_time()
+ budget=f'Approximate run seconds remaining at launch: {int(remaining)}. ' if math.isfinite(remaining) else ''
+ prompt=(budget+'Form a falsifiable hypothesis, implement it, measure and report evidence. Public checks are proxies. '
+         'Avoid adapting to public identifiers. Preserve a working fallback. Budget includes all agents, checks and final review. '
+         'Respect each evaluator sublimit and leave time for returning the result. '
+         f'Official RSI-Exam {task} research instruction:\n{instruction}\n'
+         "Read research_read_history(item='summary') when available for the current run memory. "
          'Use the run-local index for parent and recent attempt artifacts. '
-         'Read your own candidate.py to inspect the official starter.')
+         'Inspect candidate.py first. Use research_find for code locations and starter.py for the original public baseline.')
+
+ if (output_dir.parent/'input/transfer_memory.json').is_file():
+  from core.experience.transfer import selected_skills
+  from core.search.protocol import read_protocol
+  skills=selected_skills(output_dir.parent,read_protocol(output_dir.parent))
+  if skills:
+   prompt += '\nTransferable procedures, conditional advice only: '+json.dumps(skills,ensure_ascii=False)
 
  lock = threading.Lock()
  def node_event(kind, **fields):
   with lock, (output_dir/'nodes.jsonl').open('a',encoding='utf8') as stream:
    stream.write(json.dumps(dict(event=kind,attempt_id=output_dir.name,time_ns=time.time_ns(),**fields),ensure_ascii=False)+'\n')
  prompt += ('\nFollow the runner tool access manifest for this agent and phase. '
-            'An empty history is expected at startup. The current work area starts with the official starter.')
+            'An empty history is expected at startup.')
+ if not experiment:
+  prompt += ('\nRead the starter and task contract. Compare a straightforward baseline with a '
+             'structurally different method. Choose a competitive complete method now. Use the '
+             'metric, resource constraints and generalization risks to justify the choice.')
  if task in ('bbo','inventory'):
   prompt += ('\nThe evaluator may shorten the last batch. Make tell() handle the actual '
              'number of rows in X and y, including a single row. Check that ask() before the '
@@ -115,7 +141,23 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False):
   prompt += ('\nIf you use math.erf, pass a scalar; use elementwise evaluation or a tested '
              'array approximation for vector inputs. Preserve partial-generation and leftover observation '
              'accounting across ask/tell calls.')
+ if experiment:
+  if experiment.get('strategy')=='redesign':
+   prompt += ('\nA replacement algorithm is authorized. Retain the interface and resource limits. '
+              'The parent remains in the archive. Replace obsolete internals as necessary.')
+  prompt += ('\nPublic experiment for this attempt: '+json.dumps(experiment,ensure_ascii=False)
+             +' Each private draft starts from the registered parent. The writer must explicitly commit a complete candidate. For a refinement preserve unrelated behavior '
+              'and state the exact intended mechanism, its public measurement and what would falsify it. '
+              'Before writing, compare the planned old value with the actual parent, including callers. '
+              'Implement the registered mechanism first. Reject incompatible upstream alternatives. '
+              'If already applied or infeasible, identify the discrepancy explicitly. Report the actual '
+              'before/after edit and any deviations. Retaining MAS still requires a solver experiment. '
+              'Check the changed branch is reachable and account for consumed and unused budget. '
+              'The writer should probe the final written bytes. Report unsupported checks as unknown. '
+              'A contract pass alone does not demonstrate the hypothesis.')
  if task=='graph':
+  prompt += ('\nThe fifth argument of gc_lib.reference_tabucol is a relative duration in seconds. '
+             'Compute remaining time as deadline minus monotonic now. Never pass the deadline itself.')
   prompt += ('\nReturn a complete legal coloring even when search is interrupted. All restarts and repairs '
              'share the per-graph deadline. Check incremental conflict counts against full recomputation.')
  if task=='game2048':
@@ -131,16 +173,21 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False):
  failures=[]
 
  def written_candidate():
-  audit=output_dir/'tool_audit.jsonl'
-  if audit.is_file():
-   writes=(json.loads(line) for line in audit.read_text().splitlines())
-   if any(x['agent']==terminal and x['tool']=='research_write_candidate' and x['success'] for x in writes):
-    source=(workspace/terminal/'candidate.py').read_text()
-    try:
-     static_gate(task,source)
-    except (SyntaxError,ValueError):
-     return None
-    return source
+  if not (output_dir/'tool_audit.jsonl').is_file():
+   return None
+  path = workspace/terminal/'candidate.py'
+  if not path.is_file() or path.is_symlink():
+   return None
+  from vendor.agent_engine.src.tools.research import candidate_was_written
+  data = path.read_bytes()
+  if not candidate_was_written(output_dir,terminal,hashlib.sha256(data).hexdigest()):
+   return None
+  source = data.decode('utf8')
+  try:
+   static_gate(task,source)
+  except (SyntaxError,ValueError):
+   return None
+  return source
 
  class RoleRunner:
   def __init__(self):
@@ -161,7 +208,8 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False):
    delivered={}
    for key,report in reports.items():
     body=str(report)
-    excerpt=body[:7000]
+    allowance=min(10500,max(512,21000//max(1,len(reports))))
+    excerpt=body if len(body)<=allowance else body[:allowance*2//3]+' [omitted] '+body[-(allowance//3-16):]
     item=f'{output_dir.name}/{key}/{agent.id}'
     delivered[item]=key
     text += f'\n--- {item} ---\n{excerpt}\n'
@@ -175,24 +223,31 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False):
    else:
     access=describe_access(task,agent.id,terminal,history)
     node_event('tool_access',node=agent.id,phase=access['phase'],tools=list(access['tools']))
-    duty = agent.prompt + '\nRunner tool access for this agent and phase:\n' + json.dumps(access,ensure_ascii=False)
+    duty = f'Node {agent.id}, role {agent.role}. '+agent.prompt + '\nRunner tool access for this agent and phase:\n' + json.dumps(access,ensure_ascii=False)
+    from core.runtime.requests import budget_snapshot
+    remaining_tokens=budget_snapshot()
+    if remaining_tokens:
+     duty += '\nShared output budget across all agents and remaining versions: '+json.dumps(remaining_tokens)
     if delivered:
-     duty += '\nExact delivered IDs for citations: '+', '.join(f'[ref:{item}]' for item in delivered)
+     duty += '\nCite these inline reports directly, never request their IDs through history: '+', '.join(f'[ref:{item}]' for item in delivered)
     if agent.id==terminal:
-     duty += (' Make your first complete implementation an early research_write_candidate call. '
-              'Do not leave the only copy in the final chat response. Run preflight on the committed file. '
+     duty += (' Commit early via research_edit_candidate for precise changes or research_write_candidate for rewrites. Compare research_diff before preflight. '
+              'Do not leave the only copy in the final chat response. The seeded draft is not your submission. '
+              'Write it with the tool before preflight or probing. '
               'Write any fixes back to candidate.py and finish with a short report. '
               'The runner runs the official selfcheck. '
               'For implemented advice, cite both [ref:DELIVERY_ID] and [use:DELIVERY_ID] and quote the exact implemented line.')
      duty += ' For a revision, change one algorithmic mechanism and state where it changes, what the public check should show, and what would falsify it.'
-     if task in ('bbo','inventory'):
+     from core.evaluation.contract import PROBES
+     if task in PROBES:
       duty += (' After preflight, use one research_probe_candidate call to check concrete runtime errors '
                'before finishing. If the probe fails, fix the reported issue and commit the corrected file. '
                'A passing probe covers only the sampled public cases.')
     else:
-     duty += ' Send a short actionable report downstream. Finish once it contains a concrete recommendation and a check.'
-    duty += (' When relying on upstream material, cite its exact delivery ID as '
-             '[ref:DELIVERY_ID] and state the source location or intended implementation change.')
+     duty += ' You are not the final writer. Do not spend repeated steps drafting the entire solver. Finish with final_answer within 6 model calls if possible. Give a report under 2500 characters, no full solver. Never retry denied tools. Finish once it contains a concrete recommendation and a check.'
+    duty += (' Use [history:attempt_NNN/key] for indexed historical material. '
+             'Reserve [ref:...] for the listed incoming reports of this attempt only. '
+             'For each incoming report cite its ID and name one suggestion you accepted or rejected and why.')
     task_prompt = duty+'\n'+text
     result=self.delegate.run(agent,task_prompt,context)
    hit_limit = result.metadata.get('max_steps_reached', False)
@@ -200,9 +255,10 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False):
     node_event('node_step_limit',node=agent.id,max_steps=result.metadata['max_steps'])
    timed_out = (result.metadata.get('error_type') in ('APITimeoutError', 'TimeoutError')
                 or 'timed out' in (result.error or '').lower())
-   if (agent.id==terminal and not result.success and (timed_out or hit_limit)
+   disconnected = result.metadata.get('error_type')=='APIConnectionError'
+   if (agent.id==terminal and not result.success and (timed_out or hit_limit or disconnected)
        and written_candidate() is not None):
-    reason = 'step_limit' if hit_limit else 'request_timeout'
+    reason = 'step_limit' if hit_limit else ('request_timeout' if timed_out else 'connection_error')
     node_event('node_recovered',node=agent.id,reason='audited_write_before_'+reason)
     result=AgentResult(agent_id=agent.id,content='Complete candidate committed before '+reason+'.',
                        success=True,metadata=result.metadata)
@@ -214,6 +270,9 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False):
    node_event('node_output',node=agent.id,report=report,chars=len(body),
               requests=result.metadata.get('requests',0),
               sha256=hashlib.sha256(body.encode()).hexdigest())
+   for item in dict.fromkeys(re.findall(r'\[history:([^]\s]+)\]',body)):
+    node_event('history_reference',node=agent.id,artifact=item,
+               indexed=any(item in {row['label']+'/'+k for k in row['artifacts']} for row in history))
    for item in dict.fromkeys(re.findall(r'\[ref:([^]\s]+)\]',body)):
     node_event('downstream_reference',node=agent.id,delivery_id=item,verified=item in delivered)
    node_event('node_end',node=agent.id,success=result.success,report=report,
@@ -221,9 +280,6 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False):
    if not result.success:failures.append({'agent':agent.id,'error':result.error})
    return result
  final,metadata=MasRuntime(spec, RoleRunner()).run(prompt)
- (output_dir/'aggregator_response.txt').write_text(final)
- if failures:
-  (output_dir/'agent_failures.json').write_text(json.dumps(failures,ensure_ascii=False,indent=2))
  if (failures or any(not (output_dir/f'agent_{aid}.json').exists() for aid in spec.agents)):
   raise RuntimeError(f'Incomplete DAG execution: {str(failures)[:700]}')
  source=written_candidate()
@@ -238,5 +294,4 @@ def execute(config_path,task_root,task,output_dir,history,dry_run=False):
          'source':origin,'terminal':terminal,
          'agent_failures':failures,
          'configured_tools':{k:list(v.tools) for k,v in spec.agents.items()}}
- (output_dir/'mas_summary.json').write_text(json.dumps(result,indent=2,default=str))
  return result

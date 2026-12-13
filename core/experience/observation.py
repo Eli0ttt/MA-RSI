@@ -14,7 +14,23 @@ def read(path):
 
 
 def rows(path):
-    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    if not path.exists():
+        return []
+    data=[json.loads(line) for line in path.read_text().splitlines()]
+    if path.name=='events.jsonl':
+        for item in data:
+            if item.get('event')=='attempt_finished' and 'result_sha256' in item:
+                label=item['label']
+                if not re.fullmatch(r'attempt_\d+',label):
+                    raise ValueError('Invalid receipt label')
+                raw=(path.parent/label/'result.json').read_bytes()
+                if sha(raw)!=item['result_sha256']:
+                    raise ValueError('Modified attempt receipt: '+label)
+                receipt=json.loads(raw)
+                if any(item[k]!=receipt[k] for k in item.keys() & receipt.keys()):
+                    raise ValueError('Receipt index disagrees: '+label)
+                item.update(receipt)
+    return data
 
 
 def sha(data):
@@ -48,6 +64,8 @@ def evidence(run, label):
         recorded = r['solver_identity']
         if recorded!=solver_identity(source) and recorded!=solver_identity(source,legacy=True):
             raise ValueError(f'{label}: solver identity changed')
+    if r.get('stdout_sha256') and sha((d/'selfcheck.stdout').read_bytes())!=r['stdout_sha256']:
+        raise ValueError(f'{label}: public output changed')
     if r['valid']:
         output=(d/'selfcheck.stdout').read_text()
         if r.get('task')=='tdd':
@@ -230,15 +248,8 @@ def observation(run, label, infer=diagnose):
     before = (run/parent/'candidate_solver.py').read_text().splitlines()
     after = (d/'candidate_solver.py').read_text().splitlines()
     executable = {}
-    batch_declarations = {}
     for side,seq in [('old',before),('new',after)]:
         tree = ast.parse('\n'.join(seq))
-        for cls in tree.body:
-            if isinstance(cls,ast.ClassDef) and cls.name=='Optimizer':
-                for node in cls.body:
-                    if (isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='batch' for t in node.targets)
-                            and isinstance(node.value,ast.Constant) and type(node.value.value) is int):
-                        batch_declarations[side] = dict(value=node.value.value,line=node.lineno)
         executable[side] = {node.lineno for node in ast.walk(tree)
                             if isinstance(node,ast.stmt) and not
                             (isinstance(node,ast.Expr) and isinstance(node.value,ast.Constant))}
@@ -250,13 +261,13 @@ def observation(run, label, infer=diagnose):
             for n in range(start,end):
                 if n+1 in executable[side]:
                     lines[f'{side}:{n+1}']=seq[n]
-    obs['class_batch_declarations'] = batch_declarations
-    packet=dict(deliveries=edges,writer=writer,changed_lines=lines,config_diff=obs['config_diff'],
+    assessment=next((e for e in rows(run/'events.jsonl') if e.get('label')==label and e['event']=='prediction_assessed'),{})
+    proposal=next((e for e in rows(run/'events.jsonl') if e.get('label')==label and e['event']=='proposed'),{})
+    packet=dict(experiment=proposal.get('experiment'),implementation=assessment.get('implementation'),deliveries=edges,writer=writer,changed_lines=lines,config_diff=obs['config_diff'],
                 delivery_facts=obs['delivery_facts'], score_delta=obs['score_delta'],
                 matched_history=r.get('history_sha256') is not None
                                 and r.get('history_sha256')==old.get('history_sha256'),
-                proposal=next((e.get('prediction') for e in rows(run/'events.jsonl')
-                               if e['event']=='proposed' and e['label']==label),None))
+                proposal=proposal.get('prediction'))
     if len(lines)>36:
         packet['changed_lines']=dict(list(lines.items())[-36:])
     obs['matched_history']=packet['matched_history']
@@ -305,7 +316,7 @@ def record(run,label,mode,infer=diagnose):
     # Lock check + append so concurrent replay commands cannot purchase duplicate calls.
     with (run/'events.jsonl').open('r+') as stream:
         fcntl.flock(stream,fcntl.LOCK_EX)
-        events=[json.loads(x) for x in stream]
+        events=rows(run/'events.jsonl')
         existing=[e for e in events if e['event']=='local_observation' and e['label']==label]
         if existing:
             latest=existing[-1]

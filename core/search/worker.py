@@ -1,4 +1,4 @@
-"""Run a task search using the two fixed starting teams."""
+"""Run a task search using the configured initial team."""
 import argparse
 import hashlib
 import json
@@ -31,34 +31,24 @@ def digest(path):
 
 
 def trace_files(folder):
-    files = {'config': 'config.yaml', 'source': 'candidate_solver.py', 'receipt': 'result.json',
-             'nodes': 'nodes.jsonl', 'tools': 'tool_audit.jsonl', 'final_report': 'aggregator_response.txt',
-             'stdout': 'selfcheck.stdout', 'selfcheck':'selfcheck.json', 'contract':'contract.json'}
-    if (folder/'official.stdout').is_file(): files['official_selfcheck']='official.stdout'
+    files={'source':'candidate_solver.py','receipt':'result.json','nodes':'nodes.jsonl'}
     for report in folder.glob('agent_*.json'):
-        files[report.stem] = report.name
-    audit = folder / 'tool_audit.jsonl'
-    if audit.exists():
-        for line in audit.read_text().splitlines():
-            event = json.loads(line)
-            if event['tool'] == 'research_write_candidate' and event['success']:
-                agent = event['agent']
-                files[f'draft_{agent}'] = f'tool_workspace/{agent}/candidate.py'
+        files[report.stem]=report.name
+    for draft in (folder/'tool_workspace').glob('*/candidate.py'):
+        files['draft_'+draft.parent.name]=draft.relative_to(folder).as_posix()
     return {key: name for key, name in files.items() if (folder / name).is_file()}
 
 
 def agent_history(history, proposal):
     """Expose lineage artifacts plus one recent public result and failure."""
     lineage={proposal['parent']}
-    if proposal.get('crossover'):
-        lineage.add(proposal['crossover']['donor'])
     latest_valid=next((r['label'] for r in reversed(history) if r['counted']),None)
     latest_failure=next((r['label'] for r in reversed(history) if not r['valid']),None)
     allowed=lineage | {latest_valid,latest_failure}
     selected = [dict(label=r['label'], valid=r['valid'], metric=r.get('metric'),
                  error=str(r.get('error',''))[:400] or None,
                  artifacts={k:v for k,v in r['artifacts'].items()
-                            if k in ('selfcheck','receipt','nodes')
+                            if k in ('receipt','nodes') or (k.startswith('agent_') and r['label'] in lineage)
                             or (k=='source' and r['label'] in lineage | {latest_failure})
                             or (k==f"draft_{r.get('terminal_node','writer')}" and r['label']==latest_failure)})
             for r in history if r['label'] in allowed]
@@ -69,8 +59,8 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
         memory_path=None, target_score=None):
     from core.search.evolution import NoLegalChange, assess, plan, verified_diff
     from core.search.protocol import PARENTS, append, make_protocol
-    from core.runtime.providers import seed_document, seed_model
-    from core.evaluation.selection import decision_rechecks, finalize, measurements
+    from core.runtime.providers import seed_document, model_pool, seed_model
+    from core.evaluation.selection import decision_rechecks, finalize, measurements, save_partial_best, unresolved, regeneration_comparison
     from core.experience.transfer import load_memory, applicable_template
 
     groups = {'train': TRAIN_TASKS, 'test': TEST_TASKS}
@@ -95,12 +85,13 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
     for team in PARENTS:
         source = STARTING_MAS/(team+'.yaml')
         rendered = yaml.safe_dump(seed_document(yaml.safe_load(source.read_text())),sort_keys=False)
-        validate_yaml(rendered,{seed_model()})
+        validate_yaml(rendered,{*model_pool(),seed_model()})
         (frozen/source.name).write_text(rendered)
     shutil.copyfile(task_root/'instruction.md',frozen/'instruction.md')
     parents = list(PARENTS)
     if memory is not None:
-        save(frozen/'transfer_memory.json', memory)
+        # Only the selected template is frozen as a starting YAML. No other Train run is copied.
+        save(frozen/'transfer_memory.json',dict(skills=memory['skills'],source_tasks=memory['source_tasks']))
     if template is not None:
         validate_yaml(yaml.safe_dump(template))
         name = template['name']
@@ -124,6 +115,8 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
     protocol_path.write_text(yaml.safe_dump(protocol,sort_keys=False))
     info['protocol_sha256']=digest(protocol_path)
     save(frozen/'run.json',info)
+    from core.runtime.requests import start_meter
+    meter = start_meter(protocol['output_token_limit'])
     started = time.monotonic()
     deadline = started+protocol['agent_seconds']
     os.environ['MA_RSI_WORKER_DEADLINE'] = str(deadline)
@@ -144,9 +137,12 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
         request_count+=sum(r.get('generation_requests',0) for r in history)
         target = next((row for row in history if target_score is not None and row['valid']
                        and row['metric']>=target_score),None)
-        value=dict(status=status,stage=stage,active_attempt=active,replicate=replicate,calls_used=request_count,
+        value=dict(output_budget=meter.snapshot(),status=status,stage=stage,active_attempt=active,replicate=replicate,calls_used=request_count,
                    stop_reason=reason,valid_versions=len(versions),target_versions=limit,
                    attempts=len(history),n_configs=len(w),elapsed_seconds=elapsed(),versions=versions,
+                   mas_mutations=sum(r['operator']=='mutation' for r in history),
+                   mas_keeps=sum(r['operator']=='keep' for r in history),
+                   mas_controls=sum(r['operator']=='regeneration' for r in history),
                    best_visible=max((measurements(out,row)['score'] for row in used.values()),default=None),
                    hidden_score=None, first_target_attempt=target['label'] if target else None,
                    first_target_seconds=target['elapsed_to_public_result_s'] if target else None,
@@ -164,19 +160,6 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
                                   proposal['prediction'].get('topology'),proposal.get('topology_mode'))
         if actual_diff!=proposal['diff']:
             raise ValueError('Registered change differs from compiled YAML')
-        if proposal['kind']=='crossover':
-            origin=proposal['crossover']
-            parent_ids=origin['parent_ids']
-            if parent_ids!=[proposal['parent'],origin['donor']] or len(set(parent_ids))!=2:
-                raise ValueError('Crossover must identify two distinct parents')
-            donor=yaml.safe_load((out/origin['donor']/'config.yaml').read_text())
-            node=origin['node']
-            sources={key:(origin['donor'] if key==node else proposal['parent']) for key in candidate['agents']}
-            if (origin['node_sources']!=sources
-                    or not all(change['field'].startswith(f'agents.{node}.') for change in actual_diff)
-                    or any(candidate['agents'][node][field]!=donor['agents'][node][field]
-                           for field in ('role','prompt','model_id'))):
-                raise ValueError('Crossover bindings differ from the registered donor')
         return source, validate_yaml(source)[0]
 
     def attempt(team, handed, proposal=None, evaluation_kind='generation', compiled=None, summary_bytes=None):
@@ -191,6 +174,11 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
         folder.mkdir()
         config=folder/'config.yaml'
         config.write_text(config_text)
+        if proposal and proposal.get('experiment'):
+            save(folder/'experiment.json',dict(proposal['experiment'],parent=parent,
+                 collaboration=('Follow the registered solver experiment using your configured roles.'
+                                if proposal.get('pair_id') else proposal['prediction']['rationale'])))
+
         cfg=yaml.safe_load(config_text)
         from core.search.topology import terminal_id
         terminal=terminal_id(cfg)
@@ -200,16 +188,20 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
         filepath=folder/'history_index.json'
         save(filepath,handed)
         rolling = out/'run_memory.json'
-        if summary_bytes is not None:
-            (folder/'history_summary.json').write_bytes(summary_bytes)
-        elif handed and rolling.is_file():
-            shutil.copyfile(rolling, folder/'history_summary.json')
+        if handed and rolling.is_file():
+            from core.experience.rolling import bounded
+            snapshot=json.loads(summary_bytes) if summary_bytes is not None else json.loads(rolling.read_text())
+            save(folder/'history_summary.json',bounded(snapshot))
+            row_context_end=snapshot['attempts']
+        else:
+            row_context_end=0
         kind = proposal['kind'] if proposal else None
-        operator = ('initial' if kind is None else 'crossover' if kind=='crossover'
-                    else 'regeneration' if evaluation_kind=='regeneration' else 'mutation')
-        row=dict(label=label,team=team,parent=parent,terminal_node=terminal,valid=False,counted=False,
+        operator = ('initial' if kind is None
+                    else 'regeneration' if evaluation_kind=='regeneration' else 'keep' if kind=='keep' else 'mutation')
+        row=dict(label=label,history_through=row_context_end,team=team,parent=parent,terminal_node=terminal,valid=False,counted=False,
                  operator=operator, mutation_kind=kind if operator=='mutation' else None,
                  topology_mode=proposal.get('topology_mode') if proposal else None,
+                 experiment_id=proposal.get('experiment',{}).get('id') if proposal else None,
                  config_sha256=digest(config),config_identity=config_identity(cfg),
                  history_sha256=hashlib.sha256(filepath.read_bytes()+b'\0'+
                       ((folder/'history_summary.json').read_bytes() if (folder/'history_summary.json').is_file() else b'')).hexdigest(),
@@ -227,7 +219,9 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
         check_started=None
         generation_finished=None
         try:
-            execute(config,task_root,task,folder,handed)
+            execution=execute(config,task_root,task,folder,handed)
+            if execution:
+                row['delivery_source']=execution.get('source')
             stage='trajectory_check'
             nodes=[json.loads(line) for line in (folder/'nodes.jsonl').read_text().splitlines()]
             ends=[n['node'] for n in nodes if n['event']=='node_end' and n['success']]
@@ -302,33 +296,46 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
             else:
                 row['counted']=True
                 versions.append({k:row[k] for k in ('label','team','config_sha256','solver_sha256','solver_identity','metric')})
-        from core.evaluation.selection import case_scores
-        from core.search.protocol import sha
-        by_case=case_scores(row['selfcheck']) if row['valid'] else {}
         stdout=folder/'selfcheck.stdout'
-        save(folder/'selfcheck.json',dict(status='passed' if row['valid'] else 'failed' if check_started is not None else 'not_run',
-                 complete=row['valid'],metric=row.get('selfcheck',{}).get('metric'),direction='higher',
-                 by_case=by_case or None,elapsed_s=row['selfcheck_elapsed_s'],
-                 score=row.get('metric'),receipt_file='result.json',reason=row.get('error'),
-                 stdout_sha256=sha(stdout.read_bytes()) if stdout.is_file() else None))
+        row['stdout_sha256']=digest(stdout) if stdout.is_file() else None
+        # Keep only real, distinct drafts. Never traverse another attempt.
+        workspace=folder/'tool_workspace'
+        written={e['agent'] for e in rows(folder/'tool_audit.jsonl')
+                 if e['tool'] in ('research_write_candidate','research_edit_candidate') and e['success']}
+        for draft in workspace.glob('*/candidate.py'):
+            if draft.parent.name not in written or digest(draft)==row['solver_sha256']:
+                draft.unlink()
+                if not any(draft.parent.iterdir()):
+                    draft.parent.rmdir()
+        if workspace.is_dir() and not any(workspace.iterdir()):
+            workspace.rmdir()
+        for path in (folder/'selfcheck.stderr',folder/'official.stderr'):
+            if path.is_file() and not path.stat().st_size:
+                path.unlink()
+        # Experiment and bounded context are execution inputs reconstructed from the ledger.
+        for name in ('experiment.json','history_summary.json'):
+            (folder/name).unlink(missing_ok=True)
         save(folder/'result.json',row)
         row['artifacts']=trace_files(folder)
-        log('attempt_finished',**row)
+        log('attempt_finished',label=label,parent=parent,operator=row['operator'],valid=row['valid'],
+            counted=row['counted'],metric=row.get('metric'),solver_sha256=row['solver_sha256'],
+            result_sha256=digest(folder/'result.json'))
+        assessment={}
         if proposal:
             comparison=None
-            if task=='tdd' and row['valid'] and evaluation_kind=='generation':
+            if protocol['timing_sensitive'] and row['counted'] and evaluation_kind=='generation':
                 base=next(old for old in history if old['label']==parent)
-                safety=deadline-limit*row['selfcheck_elapsed_s']
+                safety=deadline-limit*max([row['selfcheck_elapsed_s'],*checks])
                 decision_rechecks(out,base,row,evaluate,safety)
                 before,after=measurements(out,base),measurements(out,row)
                 delta=after['score']-before['score']
-                known=(min(before['samples'],after['samples'])>1 or abs(delta)>protocol['tie_band'])
+                known=not unresolved(before,after,protocol)
                 comparison=dict(delta=delta if known else None,parent_samples=before['samples'],
                                 candidate_samples=after['samples'],unstable=not known)
-            log('prediction_assessed',label=label,diff_verified=True,
-                **assess(folder,parent,proposal,row,protocol['tie_band'],comparison))
+            assessment=assess(folder,parent,proposal,row,protocol['tie_band'],comparison)
+            log('prediction_assessed',label=label,diff_verified=True,**assessment)
         obs=record(out,label,'live')
-        update_summary(out, row, obs, proposal)
+        update_summary(out, row, obs, proposal, assessment)
         history.append(dict(row,local_observation=obs))
         checkpoint('running','search')
         print(label,team,'valid=',row['valid'],'counted=',row['counted'],
@@ -344,8 +351,8 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
             origins.add(team)
         if result.get('fatal_backend'):
             break
-    log('initial_pair_complete',valid_parents=sorted(origins))
-    # Retry the starting teams once if neither supplied a valid solver.
+    log('initial_evaluation_complete',valid_parents=sorted(origins))
+    # Give a failed start one retry with its error receipt.
     if not origins and time.monotonic()<deadline and not any(row.get('fatal_backend') for row in history):
         for team in PARENTS:
             if time.monotonic()>=deadline:
@@ -360,13 +367,16 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
               else 'no_valid_start' if not origins and time.monotonic()<deadline else 'deadline')
     failure_streak=0
     while origins and reason!='model_access_failed' and len(versions)<limit and time.monotonic()<deadline:
+        if not meter.snapshot()['available']:
+            reason='output_budget_exhausted'
+            break
         checks=[r['selfcheck_elapsed_s'] for r in history if r['counted']]
         reserve=limit*max(checks,default=0)
         search_deadline=deadline-reserve
         if time.monotonic()>=search_deadline:
             reason='final_review_reserve'
             break
-        if task=='tdd':
+        if protocol['timing_sensitive']:
             seen={}
             for row in history:
                 if row['counted']:
@@ -380,8 +390,6 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
         decision_id=f'decision_{len(history):03d}_{failure_streak}'
         try:
             proposal=plan(out)
-            log('proposal_received',decision_id=decision_id,parent=proposal['parent'],
-                kind=proposal['kind'],prediction=proposal['prediction'],diff=proposal['diff'])
             compiled=compile_candidate(proposal)
         except NoLegalChange as exc:
             reason='no_legal_change'
@@ -396,32 +404,40 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
                 break
             failure_streak+=1
             if failure_streak>=protocol['selector_failure_limit']:
-                reason='selector_unavailable'
+                reason='decision_validation_failed' if isinstance(exc,(ValueError,KeyError,TypeError)) else 'selector_unavailable'
                 break
             continue
         failure_streak=0
-        child=attempt(proposal['team'],agent_history(history,proposal),proposal,compiled=compiled)
+        handed=agent_history(history,proposal)
+        pair=(proposal['kind'] in ('prompt','model','topology')
+              and (proposal.get('allocation',{}).get('reserved') or proposal.get('review_pressure') or proposal['kind']=='model')
+              and not spent_pair and len(versions)<=limit-3
+              and time.monotonic()+2*(max(h['generation_elapsed_s'] for h in history)+max(checks))<search_deadline)
+        if proposal.get('allocation'):
+            print('MAS_DECISION',proposal['prediction']['action'],proposal['allocation'],flush=True)
+        if pair:
+            shared_summary=(out/'run_memory.json').read_bytes()
+            pair_id=f"attempt_{len(history):03d}/matched_history"
+            proposal=dict(proposal,pair_id=pair_id)
+        child=attempt(proposal['team'],handed,proposal,compiled=compiled)
         if child.get('fatal_backend'):
             reason='model_access_failed'
             break
         parent=next(row for row in history if row['label']==proposal['parent'])
-        child_series=measurements(out,child) if child['valid'] else None
-        plausible=(child['counted'] and child_series['score']-proposal['parent_score']>protocol['tie_band']
-                   and child['local_observation'].get('local_change') is not None)
-        if (proposal['kind']=='model' and not spent_pair and plausible and len(versions)<=limit-2
-                and child['history_sha256']!=parent['history_sha256']
-                and time.monotonic()+2*child['generation_elapsed_s']<search_deadline):
-            handed=agent_history(history,proposal)
+        if pair and time.monotonic()+child['generation_elapsed_s']+max(checks)<search_deadline:
             original=yaml.safe_load((out/parent['label']/'config.yaml').read_text())
-            pair_id=child['label']+'/matched_history'
             baseline=dict(proposal,candidate=original,kind='regenerate',diff=[],
-                          prediction=dict(proposal['prediction'], action='regenerate'),pair_id=pair_id)
-            variant=dict(proposal,pair_id=pair_id)
-            shared_summary=(out/'run_memory.json').read_bytes()
+                          topology_mode=None,model_comparison=None,
+                          prediction=dict(proposal['prediction'],action='regenerate'))
+            baseline.pop('slot_comparisons',None)
+            for key in ('edits','topology','prompts'):
+                baseline['prediction'].pop(key,None)
             a=attempt(proposal['team'],handed,baseline,'regeneration',summary_bytes=shared_summary)
-            b=attempt(proposal['team'],handed,variant,'regeneration',summary_bytes=shared_summary)
-            from core.evaluation.selection import regeneration_comparison
-            if a['valid'] and b['valid'] and task=='tdd' and a['solver_identity']!=b['solver_identity']:
+            b=child
+            if a.get('fatal_backend'):
+                reason='model_access_failed'
+                break
+            if a['valid'] and b['valid'] and protocol['timing_sensitive']:
                 decision_rechecks(out,a,b,evaluate,search_deadline)
             comparison=regeneration_comparison(out,a,b,protocol)
             log('matched_regeneration',pair_id=pair_id,origin=child['label'],
@@ -430,6 +446,8 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
                 **comparison,generation_cost_delta_s=b['generation_elapsed_s']-a['generation_elapsed_s'])
             spent_pair=True
     full=len(versions)==limit
+    if not full and not meter.snapshot()['available']:
+        reason='output_budget_exhausted'
     log('run_finished',status='completed' if full else 'partial',valid_versions=len(versions))
     selection=None
     if full:
@@ -439,8 +457,13 @@ def run(out, replicate, image, backend_version, *, task, profile='smoke', split=
         checkpoint(status,'final_review',reason=selection['status'])
     else:
         checkpoint('partial','search',reason=reason)
+        save_partial_best(out,versions,reason)
+
     from core.runtime.results import sync_results
     sync_results(out)
+    status = json.loads((out/'run.json').read_text())
+    print(f"task_finished task={task} status={status['status']} "
+          f"reason={status['stop_reason']} versions={len(versions)}/{limit}",flush=True)
     return bool(selection and selection['winner'])
 
 

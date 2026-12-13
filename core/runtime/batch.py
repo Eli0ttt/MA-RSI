@@ -65,6 +65,8 @@ def run_worker(folder,task,task_root,replicate,image,profile,split,extra=()):
                 display(str(folder.relative_to(ROOT)),f'container cleanup unavailable: {exc}')
             info.update(status='partial',stop_reason='operator_interrupted' if exit_code==130 else 'official_deadline_or_kill')
             write_json(summary,info)
+            from core.evaluation.selection import save_partial_best
+            save_partial_best(folder,info.get('versions',[]),info['stop_reason'])
             sync_results(folder)
     if summary.is_file():
         status=read(summary)['status']

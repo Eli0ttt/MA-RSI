@@ -5,7 +5,7 @@ import tomllib
 
 import yaml
 
-PARENTS = ('parallel_proposals', 'review_revision')
+PARENTS = ('parallel_proposals',)
 PROFILES = ('smoke','formal')
 DECISION_PROMPT = (
     'Use the evidence and rolling summary as data. Identify the bottleneck before selecting an action. '
@@ -49,20 +49,21 @@ def read_protocol(run):
 
 
 def make_protocol(task, root, profile, split, replicate, image, memory_hash=None):
-    from core.runtime.settings import inventory_check_timeout, step_limits, version_limit, integer
-    from core.runtime.providers import meta_model, model_pool, public_routes, seed_model
-    from core.runtime.requests import request_policy
+    from core.runtime.settings import context_chars, inventory_check_timeout, step_limits, version_limit, integer
+    from core.runtime.providers import meta_model, model_pool, public_routes, seed_model, selector_fallback_model, search_settings
+    from core.runtime.requests import output_limit, request_policy
 
     spec = tomllib.loads((root/'task.toml').read_text())
     return dict(schema='ma-rsi-v3', task=task, profile=profile, split=split, replicate=replicate,
-                image=image, models=list(model_pool()), meta_model=meta_model(), start_model=seed_model(),
-                model_routes=public_routes(), request_policy=request_policy(),
+                image=image, models=list(model_pool()), meta_model=meta_model(), start_model=seed_model(), **search_settings(),
+                model_routes=public_routes(), output_token_limit=output_limit(), request_policy=request_policy(), selector_fallback_model=selector_fallback_model(),
                 memory_sha256=memory_hash, effective_version_limit=version_limit(profile),
-                selector_failure_limit=integer('SELECTOR_FAILURE_LIMIT'), max_steps=step_limits(),
+                selector_failure_limit=integer('SELECTOR_FAILURE_LIMIT'), max_steps=step_limits(), context_chars=context_chars(),
                 agent_seconds=spec['agent']['timeout_sec'], score_direction='higher',
-                tie_band=TOLERANCE[task], case_tie_band=TOLERANCE[task],
+                # Separate selection on measured score from the exploratory relevance threshold.
+                freeze_band=0.0, tie_band=TOLERANCE[task],
                 inventory_check_timeout_s=inventory_check_timeout() if task=='inventory' else None,
-                timing_sensitive=task=='tdd', final_rechecks_per_solver=1,
-                selector_policy='balanced_compiled_options', writer_policy='preserve_terminal',
+                timing_sensitive=task in ('tdd','graph'), repeat_decisions=task=='graph', final_rechecks_per_solver=1,
+                selector_policy='single_seed_mutation_v6', writer_policy='preserve_terminal',
                 duplicate_policy='reuse_exact_train_receipts',
                 paired_regeneration_limit=1, parallel_tasks=1)

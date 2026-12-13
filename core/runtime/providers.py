@@ -73,9 +73,17 @@ def meta_model():
     return resolve(required('META_MODEL')).id
 
 
+def selector_fallback_model():
+    choice = os.environ.get('SELECTOR_FALLBACK_MODEL','').strip()
+    if not choice:
+        return None
+    route = resolve(choice).id
+    return route if route!=meta_model() else None
+
+
 def public_routes(require_keys=False):
     routes = {}
-    for model in (*model_pool(),seed_model(),meta_model()):
+    for model in filter(None,(*model_pool(),seed_model(),meta_model(),selector_fallback_model())):
         route = resolve(model)
         routes[route.id] = route.url
         if require_keys:
@@ -83,9 +91,21 @@ def public_routes(require_keys=False):
     return routes
 
 
+def search_settings():
+    from core.runtime.settings import integer
+    partner=resolve(required('MAS_PARTNER_MODEL')).id
+    if partner not in model_pool() and partner!=seed_model():
+        raise ValueError('MAS_PARTNER_MODEL must be active in MODEL_POOL')
+    policy=required('MAS_POLICY')
+    if policy not in ('adaptive','fixed'):
+        raise ValueError('MAS_POLICY must be adaptive or fixed')
+    return dict(mas_policy=policy,partner_model=partner,exploration_trials=integer('MAS_EXPLORATION_TRIALS',minimum=0))
+
+
 def seed_document(config):
+    models={'${START_MODEL}':seed_model(),'${MAS_PARTNER_MODEL}':search_settings()['partner_model']}
     for node in config['agents'].values():
-        if node['model_id'] != '${START_MODEL}':
-            raise ValueError('Starting MAS must use the configured START_MODEL placeholder')
-        node['model_id'] = seed_model()
+        if node['model_id'] not in models:
+            raise ValueError('Use a seed model placeholder in the initial YAML')
+        node['model_id']=models[node['model_id']]
     return config

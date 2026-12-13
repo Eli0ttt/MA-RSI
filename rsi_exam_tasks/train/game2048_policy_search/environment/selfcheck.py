@@ -6,7 +6,7 @@ import json
 import resource
 import signal
 
-from image_processing.evaluate import evaluate
+from evaluate import evaluate
 
 
 ROOT = Path(__file__).resolve().parent

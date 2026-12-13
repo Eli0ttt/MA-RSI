@@ -1,6 +1,6 @@
 """Qualify and launch independent tasks using the same numbered experiment batch."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import subprocess
 import sys
@@ -33,8 +33,12 @@ def main():
     common = ['--split',args.split,'--profile',args.profile,'--num',str(args.num)]
     start_options = ['--memory',str(args.memory.resolve())] if args.memory else []
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        futures = {task:pool.submit(run_task,task,common,start_options) for task in tasks}
-        results = {task:future.result() for task,future in futures.items()}
+        futures = {pool.submit(run_task,task,common,start_options):task for task in tasks}
+        results = {}
+        for future in as_completed(futures):
+            task = futures[future]
+            results[task] = future.result()
+            print('TASK_EXIT',task,results[task],flush=True)
     print('BATCH_EXIT',results,flush=True)
     return int(any(results.values()))
 

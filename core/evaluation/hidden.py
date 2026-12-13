@@ -100,7 +100,8 @@ def game2048_methods(source, staging, sha256):
     shutil.copyfile(source, methods/'main/policy.py')
     require(digest(methods/'main/policy.py') == sha256, 'Staged policy hash changed')
     lines = ['# Public 2048 experiments', '']
-    for row in map(json.loads, (run/'events.jsonl').read_text().splitlines()):
+    from core.experience.observation import rows
+    for row in rows(run/'events.jsonl'):
         if row['event'] != 'attempt_finished' or not row['valid']:
             continue
         label = row['label']

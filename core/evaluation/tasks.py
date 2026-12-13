@@ -12,3 +12,9 @@ TEST_TASKS = {'iv': IV_TASK, 'tdd': TDD_TASK}
 EVALUATORS = {'bbo': evaluate_bbo, 'inventory': evaluate_inventory,
               'graph': evaluate_graph, 'cxr': evaluate_cxr, 'game2048': evaluate_game2048,
               'iv': evaluate_iv, 'tdd': evaluate_tdd}
+
+
+def case_fields(row):
+    names={'name','case_id','dim','kind','budget','lower','upper','variable_types','regime',
+           'periods','replications','n_vertices','n_edges','target_k'}
+    return {key:value for key,value in row.items() if key in names}

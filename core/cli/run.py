@@ -19,9 +19,9 @@ from core.runtime.results import sync_results
 from core.runtime.generation import require_research_backend
 from core.runtime.qualification import verify_setup
 from core.search.protocol import PROFILES
-from core.runtime.settings import inventory_check_timeout, load_experiment, step_limits, version_limit, integer
-from core.runtime.providers import meta_model, model_pool, public_routes, seed_model
-from core.runtime.requests import request_policy
+from core.runtime.settings import context_chars, inventory_check_timeout, load_experiment, step_limits, version_limit, integer
+from core.runtime.providers import meta_model, model_pool, public_routes, seed_model, selector_fallback_model, search_settings
+from core.runtime.requests import output_limit, request_policy
 
 GROUPS = {'train': TRAIN_TASKS, 'test': TEST_TASKS}
 
@@ -74,8 +74,8 @@ def starter(split, task, revision):
 
 def qualification_settings(require_keys=False):
     return dict(code_signature=code_signature(), backend=settings(require_key=require_keys),
-                routes=public_routes(), model_pool=list(model_pool()), start_model=seed_model(), meta_model=meta_model(),
-                request_policy=request_policy(), max_steps=step_limits(),
+                routes=public_routes(), model_pool=list(model_pool()), start_model=seed_model(), **search_settings(), meta_model=meta_model(),
+                output_token_limit=output_limit(), request_policy=request_policy(), selector_fallback_model=selector_fallback_model(), max_steps=step_limits(), context_chars=context_chars(),
                 version_limits={profile:version_limit(profile) for profile in PROFILES},
                 selector_failure_limit=integer('SELECTOR_FAILURE_LIMIT'),
                 inventory_check_timeout_s=inventory_check_timeout())
@@ -103,16 +103,13 @@ def main():
         parser.error('run number must be positive')
     load_experiment()
     TMP.mkdir(exist_ok=True)
-    ready=TMP/f'{split}-{task}-v2-ready.json'
+    ready=TMP/f'{split}-{task}-{args.replicate:02d}-ready.json'
     revision=read(MANIFEST)['revision']
     if args.mode=='check':
-        check_dir=TMP/f'{split}-{task}-check'
-        check_dir.mkdir(exist_ok=True)
-        with directory_guard(check_dir, nonblocking=True):
-            ready.unlink(missing_ok=True)
-            expected=qualification_settings()
-            verify_setup()
-            image=starter(split,task,revision)
+        expected=qualification_settings()
+        verify_setup()
+        image=starter(split,task,revision)
+        with directory_guard(TMP):
             save(ready,dict(**expected,image=image))
         print(f'{split.upper()}_READY task={task} model_calls=0',flush=True)
         return

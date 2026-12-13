@@ -1,68 +1,99 @@
-"""Migrate the existing private experiment environment without printing its keys."""
+"""Validate settings and optionally test only the provider requested by the operator."""
 import argparse
-from datetime import datetime, timezone
-import json
-import os
 from pathlib import Path
 import re
-import tempfile
+from tempfile import NamedTemporaryFile
 
-from dotenv import dotenv_values
-
-from core.paths import ROOT, TMP
-from core.runtime.providers import public_routes
-from core.runtime.requests import request_policy
-from core.runtime.settings import load_experiment, version_limit
-
-PRIVATE = ROOT/'env'/'experiment.env'
-TEMPLATE = PRIVATE.with_suffix('.env.example')
+from core.cli.run import qualification_settings
+from core.paths import ROOT
+from core.runtime.providers import PROVIDERS, resolve
+from core.runtime.settings import load_experiment, validate_env
 
 
-def write_private(path, text):
-    path.parent.mkdir(parents=True,exist_ok=True)
-    with tempfile.NamedTemporaryFile('w',dir=path.parent,delete=False) as file:
-        file.write(text)
-        temporary = Path(file.name)
-    temporary.replace(path)
-
-
-def migrate():
-    old = dotenv_values(PRIVATE) if PRIVATE.is_file() else {}
-    if old and 'BIGAI_MODELS' in old:
-        print('Experiment environment already uses provider catalogs')
+def repair_ustc_quote(path):
+    """Close only the observed unterminated key, preserving all other bytes."""
+    from io import StringIO
+    raw=path.read_bytes()
+    text=raw.decode('utf8')
+    fixed,n=re.subn(r"(?m)^(USTC_API_KEY[ \t]*=[ \t]*'[^'\s#\\\"]+)(?=\r?\nUSTC_MODELS[ \t]*=)",r"\1'",text)
+    validate_env(StringIO(fixed))
+    if n==0:
+        print('ENV_ALREADY_VALID')
         return
-    defaults = TEMPLATE.read_text()
-    keep = {key:old.get(key) for key in ('MODEL_POOL','META_MODEL','BIGAI_API_KEY','OPENROUTER_API_KEY',
-                                        'USTC_API_KEY','HARBOR_BIN','RSI_SEALED_TASKS_ROOT')}
-    keep['BIGAI_API_KEY'] = keep['BIGAI_API_KEY'] or old.get('OPENAI_API_KEY')
-    lines = []
-    for line in defaults.splitlines():
-        name = re.match(r'^([A-Z_]+)=',line)
-        if name and keep.get(name[1]):
-            line = name[1]+'='+json.dumps(keep[name[1]],ensure_ascii=False)
-        lines.append(line)
-    if PRIVATE.is_file():
-        timestamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S-%f')
-        backup = TMP/f'experiment.env.before-providers-{timestamp}'
-        write_private(backup,PRIVATE.read_text())
-        print('Previous private settings copied to tmp/')
-    write_private(PRIVATE,'\n'.join(lines)+'\n')
-    os.chmod(PRIVATE,0o600)
-    print('Configured env/experiment.env. Fill the missing keys locally before enabling their models.')
+    if n!=1 or len(re.findall(r'(?m)^USTC_API_KEY\s*=',text))!=1:
+        raise ValueError('Ambiguous USTC key declaration')
+    replace_config(path,raw,fixed)
+    print('USTC_QUOTE_FIXED')
+
+
+def replace_config(path,raw,fixed):
+    if path.is_symlink():
+        raise ValueError('Refusing to replace a symlink')
+    with NamedTemporaryFile(dir=path.parent,delete=False) as stream:
+        tmp=Path(stream.name)
+        stream.write(fixed.encode('utf8'))
+    try:
+        if path.read_bytes()!=raw:
+            raise ValueError('Settings changed during repair')
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def enable_search(path):
+    from io import StringIO
+    from dotenv import dotenv_values
+    keys=('MAS_PARTNER_MODEL','MAS_EXPLORATION_TRIALS','MAS_POLICY')
+    raw=path.read_bytes()
+    text=raw.decode('utf8')
+    validate_env(StringIO(text))
+    actual=dotenv_values(stream=StringIO(text),interpolate=False)
+    defaults=dotenv_values(ROOT/'env/experiment.env.example',interpolate=False)
+    missing=[key for key in keys if key not in actual]
+    if missing:
+        replace_config(path,raw,text.rstrip('\n')+'\n'+''.join(f'{key}={defaults[key]}\n' for key in missing))
+    print('SEARCH_SETTINGS_ADDED',missing)
+
+
+def probe(pool, provider):
+    from vendor.agent_engine.src.models.model import OpenAIModel
+    selected=[m for m in pool if resolve(m).provider==provider]
+    if not selected:
+        raise SystemExit('Requested provider has no active models')
+    failed=[]
+    for name in selected:
+        try:
+            model=OpenAIModel(name,max_tokens=256,temperature=0.2,top_p=1.0)
+            value=model._call_openai_api([dict(role='user',content='Return only the word OK.')])
+            if value.strip().upper()!='OK':
+                raise ValueError('Unexpected or empty response')
+        except Exception as exc:
+            print('PROBE_FAILED',name,type(exc).__name__,getattr(exc,'status_code',None),flush=True)
+            failed.append(name)
+        else:
+            print('PROBE_OK',name,flush=True)
+    if failed:
+        raise SystemExit('Provider probe failed for '+', '.join(failed))
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('migrate','check'))
+    parser.add_argument('action',choices=('check','repair-ustc-quote','probe','enable-search'))
+    parser.add_argument('--provider',choices=PROVIDERS)
     args=parser.parse_args()
-    if args.action=='migrate':
-        migrate()
-    else:
-        load_experiment()
-        public_routes(require_keys=True)
-        policy=request_policy()
-        print(f"CONFIG_OK model_routes={len(public_routes())} timeout_s={policy['timeout_s']:g} "
-              f"max_requests={policy['max_retries']+1} smoke={version_limit('smoke')} formal={version_limit('formal')}")
+    if args.action=='repair-ustc-quote':
+        return repair_ustc_quote(ROOT/'env'/'experiment.env')
+    if args.action=='enable-search':
+        enable_search(ROOT/'env/experiment.env')
+    load_experiment()
+    config=qualification_settings(require_keys=True)
+    print('CONFIG_OK',config['model_pool'],'requests',config['request_policy'],
+          'versions',config['version_limits'],'context_chars',config['context_chars'])
+    print('SEARCH',config['mas_policy'],config['partner_model'],'exploration_trials',config['exploration_trials'])
+    if args.action=='probe':
+        if not args.provider:
+            parser.error('Choose a provider explicitly')
+        probe(config['model_pool'],args.provider)
 
 
 if __name__=='__main__':

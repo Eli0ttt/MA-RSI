@@ -2,11 +2,59 @@
 import asyncio
 import json
 import os
+import threading
 import time
 import uuid
 
 from core.runtime.providers import resolve
 from core.runtime.settings import integer, seconds
+
+
+def output_limit():
+    limit = int(os.environ.get('ARB_OUTPUT_TOKEN_LIMIT', '500000'))
+    if not 0 < limit <= 500000:
+        raise ValueError('ARB_OUTPUT_TOKEN_LIMIT must be in 1..500000')
+    return limit
+
+
+class OutputMeter:
+    """One worker per task. Hold the lock for bookkeeping only, never across I/O."""
+    def __init__(self, limit):
+        self.limit = limit
+        self.charged = 0
+        self.pending = 0
+        self.lock = threading.Lock()
+
+    def reserve(self, requested):
+        with self.lock:
+            amount = min(requested, self.limit-self.charged-self.pending)
+            if amount <= 0:
+                raise RuntimeError('Task output token budget exhausted or reserved')
+            self.pending += amount
+            return amount
+
+    def settle(self, amount, reported):
+        with self.lock:
+            self.pending -= amount
+            self.charged += reported if type(reported) is int and reported >= 0 else amount
+
+    def snapshot(self):
+        with self.lock:
+            return dict(limit=self.limit, charged=self.charged, pending=self.pending,
+                        available=max(0, self.limit-self.charged-self.pending))
+
+
+_meter = None
+
+
+def start_meter(limit):
+    global _meter
+    _meter = OutputMeter(limit)
+    return _meter
+
+
+def budget_snapshot():
+    return _meter.snapshot() if _meter is not None else None
 
 
 def request_policy():
@@ -44,16 +92,22 @@ async def complete_async(model_id, messages, *, role, on_request=None, **paramet
                 raise TimeoutError('Run budget exhausted before model request')
             event = dict(call=call_id, provider=route.provider, model=route.model, role=role,
                          request=attempt, max_requests=attempts, limit_s=limit, prompt_chars=prompt_chars)
+            if _meter is not None:
+                reserved = _meter.reserve(parameters['max_tokens'])
+                event['reserved_tokens'] = reserved
             print('model_request_start '+json.dumps(event),flush=True)
             if on_request:
                 on_request()
             started = time.monotonic()
             try:
                 timeout = type(DEFAULT_TIMEOUT)(limit, connect=min(limit,policy['connect_timeout_s']))
+                options = dict(parameters, max_tokens=reserved) if _meter is not None else parameters
                 async with asyncio.timeout(limit):
                     result = await client.chat.completions.create(model=route.model,messages=messages,
-                                                                    timeout=timeout,**parameters)
+                                                                    timeout=timeout,**options)
             except Exception as exc:
+                if _meter is not None:
+                    _meter.settle(reserved, None)
                 status = getattr(exc,'status_code',None)
                 delay = policy['backoff_s']
                 retry = retryable_error(exc) and attempt<attempts and remaining_time()>delay
@@ -67,6 +121,10 @@ async def complete_async(model_id, messages, *, role, on_request=None, **paramet
                 await asyncio.sleep(delay)
             else:
                 usage = getattr(result,'usage',None)
+                if _meter is not None:
+                    _meter.settle(reserved, getattr(usage,'completion_tokens',None))
+                    event['budget'] = budget_snapshot()
+                event['finish_reason'] = getattr(result.choices[0], 'finish_reason', None) if result.choices else None
                 details = getattr(usage,'completion_tokens_details',None)
                 print('model_request_done '+json.dumps(dict(event, elapsed_s=time.monotonic()-started,
                       prompt_tokens=getattr(usage,'prompt_tokens',None),

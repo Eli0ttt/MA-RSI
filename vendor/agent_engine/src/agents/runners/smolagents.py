@@ -87,7 +87,8 @@ class SmolagentsRunner(BaseAgentRunner):
 
             tools_to_use = [make_tool(tool, self.output_dir, spec.id,
                                       self.task_root, self.task, self.terminal)
-                            for tool in spec.tools]
+                            for tool in spec.tools
+                            if spec.id == self.terminal or tool != 'research_probe_candidate']
 
             # Only the active public task may add its officially shipped modules.
             public_task = self.task

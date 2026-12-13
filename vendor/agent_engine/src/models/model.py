@@ -72,6 +72,9 @@ class OpenAIModel:
                     api_messages.append({"role": api_role, "content": text})
 
                 # Call OpenAI API
+                from core.experience.rolling import compact_messages
+                from core.runtime.settings import context_chars
+                api_messages = compact_messages(api_messages,context_chars())
                 response_text = self.parent._call_openai_api(api_messages)
 
                 # Create token usage (OpenAI provides this in response)

@@ -1,4 +1,4 @@
-"""Verify the public task snapshot and both starting DAGs without inference."""
+"""Verify the public task snapshot and the starting DAG without inference."""
 import hashlib
 import json
 import yaml
@@ -7,7 +7,7 @@ import tomllib
 from core.paths import MANIFEST, ROOT, STARTING_MAS, TASKS
 from core.runtime.generation import validate_yaml
 from core.search.protocol import PARENTS
-from core.runtime.providers import seed_document, seed_model
+from core.runtime.providers import seed_document, model_pool, seed_model
 
 
 def verify_setup():
@@ -30,9 +30,9 @@ def verify_setup():
 
     for name in PARENTS:
         path = STARTING_MAS / (name + '.yaml')
-        spec, terminal = validate_yaml(yaml.safe_dump(seed_document(yaml.safe_load(path.read_text()))), {seed_model()})
+        spec, terminal = validate_yaml(yaml.safe_dump(seed_document(yaml.safe_load(path.read_text()))), {*model_pool(),seed_model()})
         edges = sum(map(len, spec.topology.reports_to.values()))
-        if len(spec.agents) != 4 or edges != 5 or terminal != 'writer':
+        if len(spec.agents) != 4 or edges != 5 or len(spec.get_execution_levels())!=3 or terminal != 'writer':
             raise SystemExit(f'Unexpected starting DAG: {name}')
-        print(name, spec.get_execution_levels(), 'edges', edges, 'tools_per_agent', 8)
+        print(name, spec.get_execution_levels(), 'edges', edges, 'tools_per_agent',len(spec.agents[terminal].tools))
     print('SETUP_OK')

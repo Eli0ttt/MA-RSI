@@ -5,7 +5,7 @@ import re
 import yaml
 
 from core.runtime.generation import TOOLS, validate_yaml
-from core.runtime.providers import seed_model
+from core.runtime.providers import model_pool
 from core.search.identity import config_identity
 
 MODES = {
@@ -71,15 +71,17 @@ def compile_edit(parent, mode, edit):
         raise ValueError('Cannot remove the registered solver writer')
     original_nodes = set(agents)
     for spec in new_nodes:
-        if (not isinstance(spec,dict) or set(spec)!={'id','role','prompt'}
+        if (not isinstance(spec,dict) or set(spec)!={'id','role','prompt','model_id','evidence_id','model_reason'}
                 or not all(isinstance(value,str) and value.strip() for value in spec.values())):
-            raise ValueError('Each new node needs only a nonempty id, role and prompt')
+            raise ValueError('Each new node needs id, role, prompt, model_id, evidence_id and model_reason')
+        if spec['model_id'] not in model_pool() or len(spec['model_reason'].strip())<12:
+            raise ValueError('Choose an active qualified model and explain its suitability for this node')
         node = spec['id']
         if not NODE_ID.fullmatch(node) or node in original_nodes or node in agents:
             raise ValueError('Added node ID must be valid and new')
         budgets = {key:baseline[key] for key in ('temperature','max_tokens') if key in baseline}
         agents[node] = dict(id=node,role=spec['role'].strip(),prompt=spec['prompt'].strip(),
-                            agent_type='CodeAgent',model_id=seed_model(),tools=sorted(TOOLS),**budgets)
+                            agent_type='CodeAgent',model_id=spec['model_id'],tools=sorted(TOOLS),**budgets)
 
     removed_edges = parse_edges(edit.get('remove_edges',[]))
     added_edges = parse_edges(edit.get('add_edges',[]))

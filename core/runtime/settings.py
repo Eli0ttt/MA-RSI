@@ -5,12 +5,21 @@ import os
 from core.paths import ROOT
 
 
+def validate_env(stream):
+    from dotenv.parser import parse_stream
+    for binding in parse_stream(stream):
+        if binding.error:
+            raise ValueError(f'Invalid experiment.env statement near line {binding.original.line}')
+
+
 def load_experiment():
     from dotenv import load_dotenv
 
     path = ROOT/'env'/'experiment.env'
     if not path.is_file():
         raise ValueError('Create env/experiment.env from env/experiment.env.example')
+    with path.open(encoding='utf8') as stream:
+        validate_env(stream)
     load_dotenv(path, override=True)
 
 
@@ -45,3 +54,7 @@ def inventory_check_timeout():
 
 def version_limit(profile):
     return integer(f'MAX_VALID_VERSIONS_{profile.upper()}', minimum=2)
+
+
+def context_chars():
+    return integer('MA_RSI_CONTEXT_CHARS',minimum=0) if 'MA_RSI_CONTEXT_CHARS' in os.environ else 0

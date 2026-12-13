@@ -54,6 +54,16 @@ def measurements(run, result):
                 cases={key:median(v[key] for v in cases) for key in sorted(common)})
 
 
+def unresolved(left,right,protocol):
+    if not protocol['timing_sensitive']:
+        return False
+    gap=abs(left['score']-right['score'])
+    missing=min(left['samples'],right['samples'])<2
+    if protocol.get('repeat_decisions'):
+        return missing or gap<=(left['spread']+right['spread'])/2
+    return missing and gap<=protocol['tie_band']
+
+
 def regeneration_comparison(run, control, treatment, protocol):
     if not control['valid'] or not treatment['valid']:
         return dict(score_delta=None,conclusion='unknown',comparison_reason='incomplete_pair')
@@ -64,7 +74,7 @@ def regeneration_comparison(run, control, treatment, protocol):
     left,right=measurements(run,control),measurements(run,treatment)
     delta=right['score']-left['score']
     band=protocol['tie_band']
-    if protocol['timing_sensitive'] and abs(delta)<=band and min(left['samples'],right['samples'])<2:
+    if unresolved(left,right,protocol):
         return dict(score_delta=delta,conclusion='unknown',comparison_reason='timing_unresolved')
     return dict(score_delta=delta,conclusion='up' if delta>band else 'down' if delta < -band else 'flat',
                 comparison_reason='distinct_solver_same_history')
@@ -97,7 +107,9 @@ def recheck(run, result, evaluate, deadline, kind):
     except (ValueError, RuntimeError, TimeoutError, OSError, subprocess.SubprocessError) as exc:
         event.update(error=str(exc), error_type=type(exc).__name__)
     event['elapsed_s'] = time.monotonic()-started
-    write_json(work/'receipt.json',event)
+    stderr=work/'selfcheck.stderr'
+    if stderr.is_file() and not stderr.stat().st_size:
+        stderr.unlink()
     append(run/'events.jsonl',**event)
     return event
 
@@ -106,7 +118,7 @@ def decision_rechecks(run, first, second, evaluate, deadline):
     protocol = read_protocol(run)
     if not protocol['timing_sensitive']:
         return
-    if abs(first['metric']-second['metric']) > protocol['tie_band']:
+    if not protocol.get('repeat_decisions') and abs(first['metric']-second['metric']) > protocol['tie_band']:
         return
     if (first.get('solver_identity') or first['solver_sha256']) == (
             second.get('solver_identity') or second['solver_sha256']):
@@ -146,6 +158,16 @@ def specialization_flags(source,receipt):
 
 
 
+def save_partial_best(run, versions, reason):
+    """Keep a verified public observation available after an incomplete run."""
+    if not versions:
+        return
+    best = max(versions,key=lambda row:row['metric'])
+    evidence(run,best['label'])
+    write_json(run/'partial_best.json',dict(**best,status='public_only_partial',reason=reason,
+               source=f"{best['label']}/candidate_solver.py"))
+
+
 def finalize(run, evaluate, deadline):
     protocol = read_protocol(run)
     summary = read(run/'run.json')
@@ -178,12 +200,16 @@ def finalize(run, evaluate, deadline):
             exhausted = True
         confirmed = rechecked and rechecked['valid']
         receipts = [original['selfcheck'], rechecked['receipt']] if confirmed else [original['selfcheck']]
+        if protocol.get('repeat_decisions'):
+            decisions=[x for x in rows(run/'events.jsonl') if x['event']=='public_recheck'
+                       and x['kind']=='decision' and x['label']==label and x['valid']]
+            receipts.extend(x['receipt'] for x in decisions)
         scores = [r['score'] for r in receipts]
         components = [weakest(r) for r in receipts]
         flags=specialization_flags(run/label/'candidate_solver.py',original['selfcheck'])
         exclusion=('visible_case_id_lookup' if flags else None) if confirmed else (
             'deadline' if exhausted else 'failed_public_recheck')
-        ranking.append(dict(**version, recheck=rechecked, score=median(scores),
+        ranking.append(dict(**version, sample_scores=scores, recheck=rechecked, score=median(scores),
                             worst=min(components) if all(v is not None for v in components) else None,
                             spread=max(scores)-min(scores),
                             elapsed_s=original.get('selfcheck_elapsed_s',0)+(rechecked or {}).get('elapsed_s',0),
@@ -192,7 +218,7 @@ def finalize(run, evaluate, deadline):
     selected = None
     if eligible and not exhausted:
         best = max(row['score'] for row in eligible)
-        tied = [row for row in eligible if best-row['score'] <= protocol['tie_band']]
+        tied = [row for row in eligible if best-row['score'] <= protocol.get('freeze_band',protocol['tie_band'])]
         selected = min(tied,key=lambda r: (
             -(r['worst'] if r['worst'] is not None else r['score']),
             r['spread'],r['elapsed_s'],r['solver_sha256']))
